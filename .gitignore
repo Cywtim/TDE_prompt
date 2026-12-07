@@ -9,6 +9,8 @@ test_api.py
 # Generated files (large, can regenerate)
 sources/
 results/
+/verification/
+/experiments/
 
 # Python
 __pycache__/

@@ -20,7 +20,7 @@ ZTF_prompt/
 ├── MAD.py               ← median absolute deviation (MAD) feature computation
 ├── enrich.py            ← enrich with host-galaxy Gaia/WISE info
 ├── enrich_analysis.py   ← enrich analysis.md (color ranges/AGN/baseline)
-├── cutout.py            ← SDSS/DSS host-galaxy cutout download
+├── cutout.py            ← host-galaxy cutout download (SDSS → China-VO HiPS → DSS)
 ├── download_cutouts.py  ← batch cutout download
 ├── extract_radec.py     ← extract ra/dec from metadata
 ├── eval_cutout.py       ← cutout quality assessment
@@ -458,6 +458,17 @@ Each source's analysis report has several sections:
 | §4 Classification Protocol | Classification instructions for the LLM |
 
 > Note: When calling the API, §3 (the raw data table) is dropped by default to save tokens. The System Prompt uses **color evolution** and **rise morphology** (concave = TDE, convex = SN) as the primary discriminators; rise duration and total span are secondary references.
+> **Cutout sources & fallback (Nov 2026)**: `cutout.py` tries **SDSS** DR16 ImgCutout first
+> (0.4"/px). SDSS covers only ~1/3 of the sky and answers HTTP 404 "outside the SDSS
+> footprint" elsewhere, so any failure falls back to **China-VO HiPS `CDS_P_DSS2_color`**
+> (`https://hips.china-vo.org/m/CDS_P_DSS2_color`, all sky, tiled) and then to **DSS2**
+> (archive.stsci.edu). The HiPS path mosaics `Norder9` tiles (512×512 HEALPix cells at
+> order 18, ~0.81"/px) and needs `numpy`, `pillow` and `astropy-healpix`; without them it
+> silently degrades to DSS2. Alignment was verified against SDSS on the same field
+> (cross-correlation 0.80, zero pixel offset). Use `python cutout.py --selftest` to probe
+> all three services, `--survey CHINAVO_DSS2` to force the HiPS path, and `--no-fallback`
+> to disable the chain.
+
 > In Prompt v3, a new §0.5 Source Morphology / Stellar-Contamination Gate runs before §1: it uses the cutout to detect foreground/field stars and excludes them (classified as `Others` with `"star_like": true` in `reasoning`).
 
 ---

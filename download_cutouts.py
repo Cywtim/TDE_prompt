@@ -7,6 +7,9 @@ from pathlib import Path
 SOURCES_DIR = Path(__file__).resolve().parent / "sources"
 SDSS_URL = "https://skyserver.sdss.org/dr16/SkyServerWS/ImgCutout/getjpeg"
 
+# Shared implementation (SDSS -> China-VO HiPS -> DSS fallback chain)
+from cutout import download_cutout as _shared_download_cutout
+
 
 def hmsdms_to_deg(radec_str):
     """Parse 'HH:MM:SS.S ±DD:MM:SS.S' → (ra_deg, dec_deg)."""
@@ -25,19 +28,9 @@ def hmsdms_to_deg(radec_str):
 
 
 def download_cutout(ra_deg, dec_deg, out_path, scale=0.4, size=300):
-    """Download SDSS cutout. Returns True on success."""
-    url = f"{SDSS_URL}?ra={ra_deg}&dec={dec_deg}&scale={scale}&width={size}&height={size}&opt=G"
-    try:
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            data = resp.read()
-        if len(data) < 500:
-            return False  # too small, probably error page
-        with open(out_path, "wb") as f:
-            f.write(data)
-        return True
-    except Exception:
-        return False
+    """Download a cutout (SDSS first, then China-VO HiPS / DSS fallback)."""
+    return _shared_download_cutout(ra_deg, dec_deg, out_path, survey="SDSS",
+                                   size=size, scale=scale)
 
 
 def main():

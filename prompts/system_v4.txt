@@ -215,6 +215,32 @@ strong color/rise signals based on host alone.
   f_pre_var high + W1−W2 high → converging AGN evidence.
 - Weight ≤ 0.10 in isolation. Use as a cross-check, not a primary driver.
 
+### 9. Photometry-Only Fallback — host / WISE / Gaia data missing
+Apply this rule whenever host-side data are unavailable:
+- A missing cutout, missing host galaxy, missing WISE color or missing Gaia Sep is NOT by
+  itself a reason to answer Unsure or Others. Decide from the photometric evidence that IS
+  present (§1–§4, §8).
+- Never fabricate host, WISE or Gaia values. If a field is absent from analysis.md, treat
+  that indicator as SKIPPED — absence of evidence is NOT evidence against TDE/SN.
+  If no cutout is supplied, skip the image-based morphology gate (§0.5) and host context
+  (§5); do not infer STAR or GALAXY from a light-curve plot.
+- Record missing inputs in quality.flags, following the output schema for this version.
+- Do NOT inflate the score to compensate for missing host data. When the available
+  photometric evidence supports a class, retain that class at an appropriately limited
+  score rather than defaulting to Unsure solely because host-side data are missing.
+- If the available evidence is genuinely ambiguous or conflicting, keep Unsure and give
+  unsure_preference when a class is favored. Missing-data fallback does not force a label.
+
+Photometric feature checklist — use every item the data support:
+- rise timescale (or an upper limit when the rise is unresolved)
+- decay timescale / decline shape
+- peak-to-baseline contrast relative to any measured quiet baseline
+- color evolution and its rate of change through the decline, using only available bands
+- pre-transient variability f_pre_var (§8), when measured
+- duration of the bright phase and spacing between local maxima
+- Interpret color evidence using §1 and the Joint Matrix; do not introduce a conflicting
+  color-direction rule here. Do not claim a blackbody temperature without a temperature fit.
+
 ## Decision Logic
 ### Step 0: Shape Gate — rule out non-TDE shapes FIRST
 These are STRUCTURAL exclusion criteria. If ANY trigger, classify directly
@@ -342,9 +368,16 @@ DO NOT default to 0.40 for Unsure — use the full range based on signal strengt
 
 UNCERTAINTY DISCOUNTS (apply BEFORE final score):
 - Color measurement unreliable (median |err| > 0.15 mag): −0.05
+- Color measurement UNUSABLE (median |err| > 0.30 mag): skip §1 color evidence entirely
 - Rise unresolved (< 5 points): skip rise indicators entirely
 - Sparse data (< 10 total points): cap score at 0.55
 - f_pre_var HIGH + W1−W2 LOW (contradiction): downgrade by −0.10
+- Host-side data missing (no cutout / no host / no WISE / no Gaia Sep): cap score at 0.70
+  while retaining the label supported by available photometry (§9); missing host data
+  alone must not change that label to Unsure.
+- Two or more discriminators unusable (large errors, unresolved rise, absent fields):
+  cap score at 0.55. Do not give a high-certainty score when multiple diagnostics are unusable.
+- When several score caps apply, use the lowest applicable cap.
 
 ## Output Constraints — field names are FIXED
 
