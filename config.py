@@ -114,4 +114,7 @@ for d in [SOURCES_DIR, RESULTS_DIR, ENRICHED_DIR]:
 
 # Prompt versioning
 PROMPTS_DIR = PROJECT_ROOT / "prompts"
-PROMPT_VERSION = os.environ.get("PROMPT_VERSION", "v4")  # v1 | v2 | v3 | v4
+DUAL_TABLE_VERSION = "v5"
+PROMPT_VERSION = os.environ.get("PROMPT_VERSION", "v4")
+if PROMPT_VERSION == "v2_dual_table":
+    PROMPT_VERSION = DUAL_TABLE_VERSION

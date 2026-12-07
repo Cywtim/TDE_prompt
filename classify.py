@@ -16,6 +16,7 @@ import httpx
 from openai import OpenAI
 
 import config
+from event_tables import EVENT_TITLE, archived_rows, photometry_tables
 
 
 _KEY_POOL = itertools.cycle(config.API_KEYS)
@@ -54,7 +55,7 @@ def _get_client():
 # Prompt building
 # ═══════════════════════════════════════════════════
 
-def read_md(source_id, include_raw=False):
+def read_md(source_id, include_raw=False, *, target_tables=False):
     """Read analysis.md. If include_raw=False, strip Section 3 (Raw Light Curve data table) to save tokens.
     
     Keeps: Section 1 (Metadata), Section 2 (Derived Features), Section 4 (Classification Protocol).
@@ -64,6 +65,10 @@ def read_md(source_id, include_raw=False):
     if not path.exists():
         return f"[analysis.md not found for {source_id}]"
     content = path.read_text()
+    content, marker, appendix = content.partition("\n\n" + EVENT_TITLE + "\n")
+    if target_tables:
+        tables = (EVENT_TITLE + "\n" + appendix if marker else
+                  photometry_tables(archived_rows(content), archived=True))
     if not include_raw:
         # Keep Sections 1-2 + 4 (drop Section 3 raw data table)
         parts = content.split("## Section 3:")
@@ -75,7 +80,7 @@ def read_md(source_id, include_raw=False):
                 content = parts[0] + after_sec3[sec4_start:]
             else:
                 content = parts[0]
-    return content
+    return content.rstrip() + "\n\n" + tables if target_tables else content
 
 
 def read_image_b64(source_id, filename="lightcurve.png"):
@@ -296,7 +301,7 @@ def build_prompt(target_id, few_shot, mode="text", cot=False):
                         "image_url": {"url": f"data:image/png;base64,{b64}"}
                     })
 
-    target_md = read_md(target_id)
+    target_md = read_md(target_id, target_tables=config.PROMPT_VERSION == config.DUAL_TABLE_VERSION)
     user_content.append({"type": "text", "text": target_md})
 
     if mode == "text":

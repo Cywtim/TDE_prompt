@@ -17,6 +17,7 @@ import numpy as np
 
 import config
 from MAD import mad_clip
+from event_tables import photometry_tables
 
 BAND_STR = {1: "g", 2: "r", 3: "u"}
 BAND_INT = {"WFST-g": 1, "WFST-r": 2, "WFST-u": 3}
@@ -626,6 +627,10 @@ def generate_md(source_id, arr, f, label="unknown", baseline=None):
     L.append('"quality":{"overall":"medium","flags":[]}}')
     L.append("```")
 
+    if config.PROMPT_VERSION == config.DUAL_TABLE_VERSION:
+        rows = ((i, t0 + day, BAND_STR[int(band)], flux, err)
+                for i, (day, band, flux, err) in enumerate(arr[:, :4], 1))
+        L.extend(["", photometry_tables(rows)])
     return "\n".join(L)
 
 

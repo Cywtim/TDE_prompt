@@ -34,6 +34,7 @@ ZTF_prompt/
 │   │                           morphology gate (§0.5); records `reasoning.image_morphology`
 │   │                           (incl. nested `host_galaxy` block) + closed `quality.flags`
 │   │                           vocabulary. Fallback to v3 with PROMPT_VERSION=v3
+│   ├── system_v5.txt        ← Prompt v2 + current-event and full-history photometry tables
 │   └── cot.txt              ← Chain-of-Thought additional instructions
 ├── templates/           ← Few-shot exemplar configuration files
 │   ├── fewshot.json          ← default exemplars (TDE+SN each ×1)
