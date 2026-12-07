@@ -16,7 +16,7 @@ import httpx
 from openai import OpenAI
 
 import config
-from event_tables import EVENT_TITLE, archived_rows, photometry_tables
+from event_tables import EVENT_TITLE, HISTORY_TITLE, archived_rows, photometry_tables
 
 
 _KEY_POOL = itertools.cycle(config.API_KEYS)
@@ -67,8 +67,21 @@ def read_md(source_id, include_raw=False, *, target_tables=False):
     content = path.read_text()
     content, marker, appendix = content.partition("\n\n" + EVENT_TITLE + "\n")
     if target_tables:
-        tables = (EVENT_TITLE + "\n" + appendix if marker else
-                  photometry_tables(archived_rows(content), archived=True))
+        # Recompute the window even for previously generated dual-table files.
+        # Their full-history table retains more MJD precision than legacy Day.
+        rows = []
+        if marker and HISTORY_TITLE in appendix:
+            for line in appendix.split(HISTORY_TITLE, 1)[1].splitlines():
+                cells = [c.strip() for c in line.strip("|").split("|")]
+                if len(cells) == 7 and cells[0].isdigit():
+                    try:
+                        rows.append((int(cells[0]), float(cells[2]), cells[3],
+                                     float(cells[4]), float(cells[5])))
+                    except ValueError:
+                        rows = []
+                        break
+        rounded = not rows or "MJD reconstructed from rounded Day" in appendix
+        tables = photometry_tables(rows or archived_rows(content), archived=rounded)
     if not include_raw:
         # Keep Sections 1-2 + 4 (drop Section 3 raw data table)
         parts = content.split("## Section 3:")
@@ -302,6 +315,21 @@ def build_prompt(target_id, few_shot, mode="text", cot=False):
                     })
 
     target_md = read_md(target_id, target_tables=config.PROMPT_VERSION == config.DUAL_TABLE_VERSION)
+    if config.PROMPT_VERSION == config.DUAL_TABLE_VERSION:
+        target_md += (
+            "\n\n## Final v5 decision for this target\n"
+            "Use the system JSON schema, including Unsure. The embedded report protocol is historical. "
+            "In reasoning.primary_signal first identify the observed optical pattern. "
+            "Before using timing, state which of onset, peak and recovery are bracketed in each relevant "
+            "band. Report a bound or an unconstrained duration for incomplete phases; apply timing cuts "
+            "only if supported over the allowed interval. "
+            "For an AGN verdict, cite measured pre-event variability or dated same-band evidence "
+            "of recurrent or persistent variability beyond the current brightening and the photometric errors. "
+            "A single rise and partial decline is insufficient. Gaia counterpart separation does not "
+            "locate the galaxy center, and WISE color describes the host. If the AGN evidence check "
+            "fails, evaluate SN and TDE from their own positive evidence; use Unsure if they cannot "
+            "be distinguished. Sparse coverage alone does not establish Others."
+        )
     user_content.append({"type": "text", "text": target_md})
 
     if mode == "text":

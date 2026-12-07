@@ -1,4 +1,4 @@
-"""Target-only v2 photometry appendix for new and archived survey reports."""
+"""Target-only v5 photometry appendix for new and archived survey reports."""
 import re
 from collections import defaultdict
 
@@ -41,7 +41,6 @@ def event_window(rows):
     nights = sorted({int(np.floor(row[1])) for row in rows})
     quiet = set()
     elevated = defaultdict(set)
-    unknown = set()
     for band in sorted({row[2] for row in rows}):
         series = []
         for (observed_band, night), values in sorted(groups.items()):
@@ -50,26 +49,41 @@ def event_window(rows):
                 weights = (min(err) / err) ** 2
                 series.append((night, np.average(flux, weights=weights), min(err) / np.sqrt(sum(weights))))
         if len(series) < 2:
-            unknown.update((band, night) for night, _, _ in series)
             continue
         dates, flux, err = np.asarray(series).T
-        stable = np.abs(np.diff(flux)) <= 2 * np.hypot(err[:-1], err[1:])
-        centers = ((flux[:-1] + flux[1:]) / 2)[stable]
-        if not len(centers):
-            unknown.update((band, int(n)) for n in dates)
-            continue
-        level = np.quantile(centers, .25, method="lower")
-        mask = np.abs(flux - level) <= 2 * np.hypot(err, np.median(err))
-        if mask.sum() < 2:
-            unknown.update((band, int(n)) for n in dates)
-            continue
-        level = np.median(flux[mask])
-        mad = 1.4826 * np.median(np.abs(flux[mask] - level))
-        level_err = max(mad, np.median(err[mask])) / np.sqrt(mask.sum())
-        noise = np.hypot(err, np.hypot(mad, level_err))
-        quiet.update((band, int(n)) for n in dates[(flux <= level) & (flux >= level - 2 * noise)])
-        for n in dates[flux - level >= 3 * noise]:
-            elevated[int(n)].add(band)
+        # Anchor each comparison to two earlier nights. A later plateau must
+        # never become the baseline used to judge the rise leading up to it.
+        def reference(first):
+            pair = slice(first, first + 2)
+            f0, f1 = flux[pair]
+            e0, e1 = err[pair]
+            stable = abs(f1 - f0) <= 2 * np.hypot(e0, e1)
+            if stable:
+                quiet.update((band, int(n)) for n in dates[pair])
+            return pair, stable, (f0 + f1) / 2, 1.4826 * abs(f1 - f0) / 2, np.hypot(e0, e1) / 2
+
+        ref, stable, level, scatter, level_error = reference(0)
+        for i in range(2, len(series)):
+            night = int(dates[i])
+            noise = np.hypot(err[i], np.hypot(scatter, level_error))
+            if stable:
+                if flux[i] - level >= 3 * noise:
+                    elevated[night].add(band)
+                elif level - 2 * noise <= flux[i] <= level:
+                    quiet.add((band, night))
+            else:
+                # With no measured quiet level, require the new night to
+                # exceed BOTH reference nights, including their uncertainties.
+                if np.all(flux[i] - flux[ref] >= 3 * np.hypot(err[i], err[ref])):
+                    elevated[night].add(band)
+            # A sustained drop can establish a lower reference, including
+            # when observations started bright. An isolated dip cannot.
+            recent = slice(i - 1, i + 1)
+            if (np.max(flux[recent]) < (level if stable else max(flux[ref]))
+                    and abs(flux[i] - flux[i - 1]) <= 2 * np.hypot(err[i], err[i - 1])
+                    and (not stable or np.all(level - flux[recent] >
+                                              2 * np.hypot(err[recent], level_error)))):
+                ref, stable, level, scatter, level_error = reference(i - 1)
 
     observations = defaultdict(set)
     for _, mjd, band, _, _ in rows:
@@ -80,9 +94,16 @@ def event_window(rows):
     stops = [0, *boundaries, len(nights)]
     for left, right in reversed(list(zip(stops, stops[1:]))):
         if sum(len(elevated[n]) for n in nights[left:right]) >= 2:
-            return nights[left], nights[right - 1], quiet, "supported elevated episode"
-    if unknown and not quiet:
-        return nights[0], nights[-1], quiet, "unconstrained window; all available measurements shown"
+            status = ("supported elevated episode" if left else
+                      "supported brightening; onset unconstrained")
+            return nights[left], nights[right - 1], quiet, status
+    # Use the same joint quiet-night boundary as the episode splitter. A
+    # compatible pair in an isolated band cannot by itself delimit an event.
+    if groups and not boundaries:
+        return nights[0], nights[-1], quiet, (
+            "unconstrained candidate window; all available observations included; "
+            "a single continuous outburst is unconfirmed"
+        )
     return None, None, quiet, "no independently supported elevated episode"
 
 
