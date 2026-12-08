@@ -394,7 +394,9 @@ def _color_subtable(label, band_pair, color_mag, color_flux, arr, span):
 
     if len(ec_valid) and len(lc_valid):
         dc = np.nanmean(lc) - np.nanmean(ec)
-        if abs(dc) < 0.05:
+        if config.PROMPT_VERSION == config.DUAL_TABLE_VERSION:
+            evo = "Full-history change; see post-peak evidence in A"
+        elif abs(dc) < 0.05:
             evo = "Flat (no clear evolution)"
         elif np.nanmean(ec) > np.nanmean(lc):
             evo = "Red to Blue (TDE-like)"
@@ -438,25 +440,28 @@ def generate_md(source_id, arr, f, label="unknown", baseline=None):
     L.append(f"| MJD range | {t0:.1f} to {t0 + span:.1f} (span = {span:.0f} d) |")
     L.append(f"| Total points | {n} (g: {gn}, r: {rn}, u: {un}) |")
     L.append(f"| Peak flux | {pk_flux:.1f} uJy ({pk_band}-band, day {pk_day:.1f}) |")
-    L.append(f"| Rise time | {rise_t:.0f} d |")
-    L.append(f"| Decline rate | {drate:+.3f} uJy/d |")
+    if config.PROMPT_VERSION != config.DUAL_TABLE_VERSION:
+        L.append(f"| Rise time | {rise_t:.0f} d |")
+        L.append(f"| Decline rate | {drate:+.3f} uJy/d |")
     L.append(f"| Cadence | ~{span / max(n, 1):.1f} d mean |")
     L.append("")
 
     L.append("## Section 2: Derived Features\n")
-    L.append("### 2.1 Global Morphology\n")
-    L.append("| Indicator | Value | Hint |")
-    L.append("|-----------|-------|------|")
-    rise_hint = "fast" if rise_t < 30 else ("moderate" if rise_t < 60 else "slow")
-    L.append(f"| Rise rate | +{rise_rate:.2f} uJy/d | {rise_hint} |")
-    dec_hint = "power-law" if drate > -0.15 else "steep"
-    L.append(f"| Decline | {drate:+.3f} uJy/d | {dec_hint} |")
-    L.append("")
+    if config.PROMPT_VERSION != config.DUAL_TABLE_VERSION:
+        L.append("### 2.1 Global Morphology\n")
+        L.append("| Indicator | Value | Hint |")
+        L.append("|-----------|-------|------|")
+        rise_hint = "fast" if rise_t < 30 else ("moderate" if rise_t < 60 else "slow")
+        L.append(f"| Rise rate | +{rise_rate:.2f} uJy/d | {rise_hint} |")
+        dec_hint = "power-law" if drate > -0.15 else "steep"
+        L.append(f"| Decline | {drate:+.3f} uJy/d | {dec_hint} |")
+        L.append("")
 
     L.append("### 2.2 Color Evolution (mag)\n")
     L.append("> TDE color zones: g−r ∈ (−0.6, +0.1), u−g ∈ (−0.5, +0.4), u−r ∈ (−0.9, +0.2)\n")
     L.append("> Range-first: if values stay within TDE zone → TDE-like regardless of delta direction.\n")
-    L.append("> Evolution (secondary): Red→Blue (Δ<−0.15) = TDE; Blue→Red (Δ>+0.15) outside zone = SN.\n")
+    if config.PROMPT_VERSION != config.DUAL_TABLE_VERSION:
+        L.append("> Evolution (secondary): Red→Blue (Δ<−0.15) = TDE; Blue→Red (Δ>+0.15) outside zone = SN.\n")
     L.append("")
 
     # g-r subtable
@@ -545,7 +550,8 @@ def generate_md(source_id, arr, f, label="unknown", baseline=None):
     if baseline is not None:
         L.append("### 2.5 Baseline Detection\n")
         L.append(f"> Quiet = |flux| < max({BASELINE_FRAC} × peak_flux_band, {BASELINE_ABS_FLOOR} μJy). Per-band independent.\n")
-        L.append(f"> **Interpretation:** Pre-peak baseline → transient rises from quiescence (TDE/SN). Post-peak return → event may have ended (favors SN Ni-decay tail). No return → still declining (TDE-like).\n")
+        if config.PROMPT_VERSION != config.DUAL_TABLE_VERSION:
+            L.append(f"> **Interpretation:** Pre-peak baseline → transient rises from quiescence (TDE/SN). Post-peak return → event may have ended (favors SN Ni-decay tail). No return → still declining (TDE-like).\n")
         L.append("")
         L.append("| Zone | Band | Detected | N pts | Mean Flux | MJD Range | Peak Flux | Threshold |")
         L.append("|------|------|:--------:|:-----:|:---------:|-----------|:---------:|:---------:|")
@@ -606,6 +612,12 @@ def generate_md(source_id, arr, f, label="unknown", baseline=None):
         L.append(row)
     L.append("")
 
+    if config.PROMPT_VERSION == config.DUAL_TABLE_VERSION:
+        rows = ((i, t0 + day, BAND_STR[int(band)], flux, err)
+                for i, (day, band, flux, err) in enumerate(arr[:, :4], 1))
+        L.extend(["", photometry_tables(rows)])
+        return "\n".join(L)
+
     L.append("## Section 4: Classification Protocol\n")
     L.append("### System Instruction")
     L.append("Classify this transient light curve as **TDE / SN / AGN / Others**.\n")
@@ -627,10 +639,6 @@ def generate_md(source_id, arr, f, label="unknown", baseline=None):
     L.append('"quality":{"overall":"medium","flags":[]}}')
     L.append("```")
 
-    if config.PROMPT_VERSION == config.DUAL_TABLE_VERSION:
-        rows = ((i, t0 + day, BAND_STR[int(band)], flux, err)
-                for i, (day, band, flux, err) in enumerate(arr[:, :4], 1))
-        L.extend(["", photometry_tables(rows)])
     return "\n".join(L)
 
 
@@ -668,7 +676,9 @@ def process_one(path, label="unknown", force=False, source_id=None):
         return None
     arr = auto_convert_units(arr)
     arr = arr[np.isin(arr[:, 1], [1, 2, 3])]
-    arr, _mask, _mad_stats = mad_clip(arr)
+    arr, _mask, _mad_stats = mad_clip(
+        arr, preserve_supported=config.PROMPT_VERSION == config.DUAL_TABLE_VERSION
+    )
     if len(arr) < config.MIN_PTS:
         print(f"  [skip] {source_id} - only {len(arr)} pts after filtering")
         return None

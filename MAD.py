@@ -14,7 +14,36 @@ Algorithm:
 import numpy as np
 
 
-def mad_clip(arr, n_mad=5.0, max_iter=3):
+def _supported_bright_points(arr, kept):
+    """Recover positive MAD outliers corroborated on another night or in another band."""
+    time, band, flux, err = arr.T
+    night = np.floor(time)
+    excess = np.zeros(len(arr))
+    bright = np.zeros(len(arr), dtype=bool)
+    valid = np.isfinite(arr).all(axis=1) & (err > 0)
+    for b in np.unique(band):
+        rows = (band == b) & valid
+        reference = flux[rows & kept]
+        if len(reference) < 4:
+            continue
+        median = np.median(reference)
+        scatter = 1.4826 * np.median(np.abs(reference - median))
+        excess[rows] = flux[rows] - median
+        bright[rows] = excess[rows] > 3 * np.maximum(err[rows], scatter)
+
+    recovered = np.zeros(len(arr), dtype=bool)
+    witnesses = np.flatnonzero(bright)
+    for i in np.flatnonzero(bright & ~kept):
+        gap = np.abs(night[witnesses] - night[i])
+        nearby_night = (band[witnesses] == band[i]) & (gap >= 1) & (gap <= 7)
+        other_band = (band[witnesses] != band[i]) & (gap == 0)
+        # A modest real event should not rescue a much larger isolated spike.
+        comparable = excess[witnesses] >= excess[i] / 3
+        recovered[i] = np.any((nearby_night | other_band) & comparable)
+    return recovered
+
+
+def mad_clip(arr, n_mad=5.0, max_iter=3, *, preserve_supported=False):
     """
     Per-band iterative MAD clipping.
 
@@ -26,6 +55,8 @@ def mad_clip(arr, n_mad=5.0, max_iter=3):
         Threshold in MAD units. Higher = more conservative (fewer clipped).
     max_iter : int, default 3
         Maximum iterations.
+    preserve_supported : bool
+        Restore independently supported bright measurements after clipping.
 
     Returns
     -------
@@ -64,6 +95,9 @@ def mad_clip(arr, n_mad=5.0, max_iter=3):
                 changed = True
         if not changed:
             break
+
+    if preserve_supported and not mask.all():
+        mask |= _supported_bright_points(arr, mask)
 
     arr_clean = arr[mask]
 

@@ -133,7 +133,9 @@ def plot_one(path, force=False, source_id=None):
 
     arr = auto_convert_units(arr)
     arr = arr[np.isin(arr[:, 1], [1, 2, 3])]
-    arr, _mask, _mad_stats = mad_clip(arr)
+    arr, _mask, _mad_stats = mad_clip(
+        arr, preserve_supported=config.PROMPT_VERSION == config.DUAL_TABLE_VERSION
+    )
     if len(arr) < config.MIN_PTS:
         print(f"  [skip] {source_id} - only {len(arr)} pts after filtering")
         return None

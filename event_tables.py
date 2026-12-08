@@ -1,5 +1,6 @@
 """Target-only v5 photometry appendix for new and archived survey reports."""
 import re
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
 
 import numpy as np
@@ -41,6 +42,9 @@ def event_window(rows):
     nights = sorted({int(np.floor(row[1])) for row in rows})
     quiet = set()
     elevated = defaultdict(set)
+    continuing_nights = set()
+    fading_bands = []
+    opening_fade_bands = []
     for band in sorted({row[2] for row in rows}):
         series = []
         for (observed_band, night), values in sorted(groups.items()):
@@ -51,6 +55,20 @@ def event_window(rows):
         if len(series) < 2:
             continue
         dates, flux, err = np.asarray(series).T
+        # Within a band, each of two consecutive observed nights must exceed
+        # both of two later consecutive nights, with independent flux errors.
+        for first in range(len(series) - 3):
+            bright = slice(first, first + 2)
+            later = slice(first + 2, None)
+            drop = flux[bright, None] - flux[None, later]
+            uncertainty = np.hypot(err[bright, None], err[None, later])
+            lower = np.all(drop >= 3 * uncertainty, axis=0)
+            if np.any(lower[:-1] & lower[1:]):
+                fading_bands.append(band)
+                if first == 0:
+                    opening_fade_bands.append(band)
+                break
+
         # Anchor each comparison to two earlier nights. A later plateau must
         # never become the baseline used to judge the rise leading up to it.
         def reference(first):
@@ -85,10 +103,24 @@ def event_window(rows):
                                               2 * np.hypot(err[recent], level_error)))):
                 ref, stable, level, scatter, level_error = reference(i - 1)
 
+        # A short gap in a sustained elevated band can contain nights on
+        # which only a different band was observed at its reference level.
+        # Require two elevated nights on each side and no significant new
+        # rise across the gap before treating it as a continuing episode.
+        active = [band in elevated[int(n)] for n in dates]
+        cadence = np.median(np.diff(dates))
+        for i in range(2, len(series) - 1):
+            gap = dates[i] - dates[i - 1]
+            if (1 < gap <= 3 * cadence and all(active[i - 2:i + 2])
+                    and flux[i] - flux[i - 1] <= 2 * np.hypot(err[i], err[i - 1])):
+                continuing_nights.update(nights[bisect_right(nights, dates[i - 1]):
+                                                bisect_left(nights, dates[i])])
+
     observations = defaultdict(set)
     for _, mjd, band, _, _ in rows:
         observations[int(np.floor(mjd))].add(band)
-    is_quiet = [all((b, n) in quiet for b in observations[n]) for n in nights]
+    is_quiet = [n not in continuing_nights and all((b, n) in quiet for b in observations[n])
+                for n in nights]
     # Two observed quiet nights delimit episodes. A gap alone does not.
     boundaries = [i for i in range(1, len(nights)) if is_quiet[i - 1] and is_quiet[i]]
     stops = [0, *boundaries, len(nights)]
@@ -97,6 +129,22 @@ def event_window(rows):
             status = ("supported elevated episode" if left else
                       "supported brightening; onset unconstrained")
             return nights[left], nights[right - 1], quiet, status
+    # Prefer a later supported rising episode when one exists. A lower state
+    # after a decline is not evidence of quiescence before that decline.
+    if opening_fade_bands:
+        bands = ", ".join(opening_fade_bands)
+        return nights[0], nights[-1], quiet, (
+            f"opening nights significantly brighter than later nights in {bands}; "
+            "candidate fading event, full observed history shown; onset unobserved, "
+            "compare measured peaks within each band; return to quiescence unconfirmed"
+        )
+    if fading_bands:
+        bands = ", ".join(fading_bands)
+        return nights[0], nights[-1], quiet, (
+            f"supported decline within the observed history in {bands}; "
+            "two consecutive higher nights precede two consecutive lower nights; "
+            "full history shown, assess onset and recovery from the data"
+        )
     # Use the same joint quiet-night boundary as the episode splitter. A
     # compatible pair in an isolated band cannot by itself delimit an event.
     if groups and not boundaries:
@@ -105,6 +153,116 @@ def event_window(rows):
             "a single continuous outburst is unconfirmed"
         )
     return None, None, quiet, "no independently supported elevated episode"
+
+
+def _weighted_mean(values, errors, *, allow_scatter=False):
+    weights = (errors.min() / errors) ** 2
+    mean = np.average(values, weights=weights)
+    uncertainty = errors.min() / np.sqrt(weights.sum())
+    if allow_scatter and len(values) > 1:
+        chi2 = np.sum(((values - mean) / errors) ** 2)
+        uncertainty *= max(1.0, np.sqrt(chi2 / (len(values) - 1)))
+    return mean, uncertainty
+
+
+def _event_color_pairs(left, right, times, a, b, blue, red):
+    """Match independent nightly detections, preferring same-night then shortest lag."""
+    candidates = []
+    for n in left:
+        for m in range(n - 3, n + 4):
+            if m in right:
+                lag = abs(times[a, n] - times[b, m])
+                if lag <= 3:
+                    candidates.append((n != m, lag, n, m))
+    used_left, used_right = set(), set()
+    pairs = []
+    for different_nights, lag, n, m in sorted(candidates):
+        if n in used_left or m in used_right:
+            continue
+        used_left.add(n)
+        used_right.add(m)
+        f1, e1 = left[n]
+        f2, e2 = right[m]
+        color = -2.5 * np.log10(f1 / f2)
+        error = 2.5 / np.log(10) * np.hypot(e1 / f1, e2 / f2)
+        low, high = color - 2 * error, color + 2 * error
+        if low >= blue and high <= red:
+            location = "inside zone"
+        elif low > red:
+            location = "redward of zone"
+        elif high < blue:
+            location = "blueward of zone"
+        else:
+            location = "overlaps zone boundary"
+        note = ""
+        if different_nights:
+            note = ", non-simultaneous"
+            for data, night, flux, err in ((left, n, f1, e1), (right, m, f2, e2)):
+                if any(k in data and abs(data[k][0] - flux) > 2 * np.hypot(err, data[k][1])
+                       for k in range(min(n, m) - 1, max(n, m) + 2)):
+                    note += ", nearby flux varies"
+                    break
+        pairs.append((min(n, m), f"{n}/{m}: {color:+.2f} +/- {error:.2f} (dt={lag:.2f} d{note}; photometric 2-sigma interval {location})"))
+    return [description for _, description in sorted(pairs)]
+
+
+def _decline_colors(rows, start, end):
+    """Use independent same-night colors after both observed nightly maxima in A."""
+    groups = defaultdict(list)
+    for _, mjd, band, flux, error in rows:
+        if np.isfinite(mjd) and start <= np.floor(mjd) <= end and np.isfinite(flux) and np.isfinite(error) and error > 0:
+            groups[band, int(np.floor(mjd))].append((flux, error, mjd))
+    times = {}
+    detections = defaultdict(dict)
+    for (band, night), observations in groups.items():
+        fluxes, errors, dates = np.asarray(observations).T
+        flux, error = _weighted_mean(fluxes, errors)
+        times[band, night] = np.average(dates, weights=(errors.min() / errors) ** 2)
+        if flux >= 3 * error:
+            detections[band][night] = flux, error
+
+    lines = ["Colors in A (S/N >= 3 in both bands). Event colors allow up to 3 days; post-peak trends use same-night pairs."]
+    for band, nightly in sorted(detections.items()):
+        peak = max(nightly, key=lambda n: nightly[n][0])
+        last = max(nightly)
+        if last > peak:
+            days = times[band, last] - times[band, peak]
+            rate = (nightly[last][0] - nightly[peak][0]) / days
+            lines.append(f"- {band} observed peak to last detection: MJD {peak} to {last}, "
+                         f"{rate:+.2f} uJy/d over {days:.1f} d (endpoint slope only).")
+    for a, b, blue, red in (("g", "r", -.6, .1), ("u", "g", -.5, .4), ("u", "r", -.9, .2)):
+        left, right = detections[a], detections[b]
+        if not left or not right:
+            lines.append(f"- {a}-{b}: insufficient detections.")
+            continue
+        pairs = _event_color_pairs(left, right, times, a, b, blue, red)
+        if pairs:
+            lines.append(f"- Measured {a}-{b} in A (band nights, mag, photometric error only): "
+                         + "; ".join(pairs) + ".")
+        peak = max(max(d, key=lambda n: d[n][0]) for d in (left, right))
+        nights = sorted(n for n in left.keys() & right.keys() if n > peak)
+        if len(nights) < 4:
+            lines.append(f"- {a}-{b}: {len(nights)} paired decline nights; same-night early/late statistic unavailable.")
+            continue
+        colors, errors = [], []
+        for n in nights:
+            f1, e1 = left[n]
+            f2, e2 = right[n]
+            colors.append(-2.5 * np.log10(f1 / f2))
+            errors.append(2.5 / np.log(10) * np.hypot(e1 / f1, e2 / f2))
+        phases = np.array_split(np.arange(len(nights)), 2)
+        (early, e_early), (late, e_late) = [
+            _weighted_mean(np.asarray(colors)[ix], np.asarray(errors)[ix], allow_scatter=True)
+            for ix in phases
+        ]
+        delta = late - early
+        error = np.hypot(e_early, e_late)
+        verdict = "same-night early/late test does not establish reddening"
+        if blue <= early <= red and delta - 2 * error > .15 and late - 2 * e_late > red:
+            verdict = "SN-like"
+        lines.append(f"- {a}-{b}: {len(nights)} nights, early {early:+.3f} +/- {e_early:.3f}, "
+                     f"late {late:+.3f} +/- {e_late:.3f}, delta {delta:+.3f} +/- {error:.3f} mag; {verdict}.")
+    return lines
 
 
 def photometry_tables(rows, *, archived=False):
@@ -121,6 +279,8 @@ def photometry_tables(rows, *, archived=False):
     lines.append("The original plot and derived features summarize the full history in B.")
     header = ["| Row ID | Night | MJD | Band | Flux (uJy) | Error (uJy) | Scope |",
               "|---:|---:|---:|---|---:|---:|---|"]
+    if start is not None:
+        lines.extend(_decline_colors(rows, start, end))
     lines.extend(header)
     history = []
     for index, mjd, band, flux, err in rows:

@@ -55,13 +55,13 @@ def _get_client():
 # Prompt building
 # ═══════════════════════════════════════════════════
 
-def read_md(source_id, include_raw=False, *, target_tables=False):
+def read_md(source_id, include_raw=False, *, target_tables=False, source_dir=None):
     """Read analysis.md. If include_raw=False, strip Section 3 (Raw Light Curve data table) to save tokens.
     
     Keeps: Section 1 (Metadata), Section 2 (Derived Features), Section 4 (Classification Protocol).
     Drops: Section 3 (Raw Light Curve) — the dense per-point data table.
     """
-    path = config.SOURCES_DIR / source_id / "analysis.md"
+    path = (source_dir or config.SOURCES_DIR) / source_id / "analysis.md"
     if not path.exists():
         return f"[analysis.md not found for {source_id}]"
     content = path.read_text()
@@ -82,6 +82,13 @@ def read_md(source_id, include_raw=False, *, target_tables=False):
                         break
         rounded = not rows or "MJD reconstructed from rounded Day" in appendix
         tables = photometry_tables(rows or archived_rows(content), archived=rounded)
+        # The legacy endpoints can belong to different bands. A supplies band-specific slopes.
+        content = re.sub(r"(?m)^\| (?:Rise time|Decline rate) \|[^\n]*\n", "", content)
+        content = re.sub(r"(?ms)^### 2\.1 Global Morphology[^\n]*\n.*?(?=^#{2,3} |\Z)", "", content)
+        content = re.sub(r"(?m)^> Evolution \(secondary\):[^\n]*\n", "", content)
+        # Archived reports used the sign of the full-history color change.
+        content = re.sub(r"(?im)^(\| \*\*Evolution\*\*[^\n]*?\*\*)(?:Blue to Red \(SN-like\)|Red to Blue \(TDE-like\))(\*\* \|)$",
+                         r"\1Full-history change; see post-peak evidence in A\2", content)
     if not include_raw:
         # Keep Sections 1-2 + 4 (drop Section 3 raw data table)
         parts = content.split("## Section 3:")
@@ -93,11 +100,15 @@ def read_md(source_id, include_raw=False, *, target_tables=False):
                 content = parts[0] + after_sec3[sec4_start:]
             else:
                 content = parts[0]
+    if config.PROMPT_VERSION == config.DUAL_TABLE_VERSION:
+        # Archived reports and exemplars embed protocols under different section numbers.
+        content = re.sub(r"(?ms)^## Section \d+: Classification Protocol[^\n]*\n.*?(?=^## |\Z)", "", content)
+        content = re.sub(r"(?m)^> \*\*Interpretation:\*\* Pre-peak baseline[^\n]*\n", "", content)
     return content.rstrip() + "\n\n" + tables if target_tables else content
 
 
-def read_image_b64(source_id, filename="lightcurve.png"):
-    path = config.SOURCES_DIR / source_id / filename
+def read_image_b64(source_id, filename="lightcurve.png", *, source_dir=None):
+    path = (source_dir or config.SOURCES_DIR) / source_id / filename
     if not path.exists():
         return None
     with open(path, "rb") as f:
@@ -122,6 +133,8 @@ def _load_fewshot_json(exemplar_set=None):
     """Load curated few-shot exemplars from templates/fewshot{_set}.json.
     Returns dict {class_name: [source_id, ...]} or None if file not found.
     """
+    if exemplar_set is None and config.PROMPT_VERSION == config.DUAL_TABLE_VERSION:
+        exemplar_set = "v5"
     if exemplar_set:
         path = config.TEMPLATES_DIR / f"fewshot_{exemplar_set}.json"
     else:
@@ -149,7 +162,10 @@ def sample_few_shot(idx, n_per_class=None, exclude=None, exemplar_set=None):
             for sid in fs.get(cls_name, []):
                 if sid in exclude:
                     continue
-                if sid not in idx:
+                bundle = config.TEMPLATES_DIR / "v5_examples" / sid
+                bundled = (config.PROMPT_VERSION == config.DUAL_TABLE_VERSION
+                           and (bundle / "analysis.md").is_file() and (bundle / "lightcurve.png").is_file())
+                if sid not in idx and not bundled:
                     print(f"  [warn] fewshot exemplar '{sid}' not in index.json, skipping")
                     continue
                 selected.append((sid, cls_name))
@@ -262,17 +278,20 @@ def build_prompt(target_id, few_shot, mode="text", cot=False):
         for fs_id, fs_label in few_shot:
             user_content.append({"type": "text", "text": f"### Example: {fs_label} ({fs_id})\n"})
 
+            source_dir = config.SOURCES_DIR
+            curated = config.TEMPLATES_DIR / "v5_examples"
+            if config.PROMPT_VERSION == config.DUAL_TABLE_VERSION and (curated / fs_id).is_dir():
+                source_dir = curated
             if mode == "multimodal":
                 for img_name in config.MULTIMODAL_IMAGES:
-                    if has_image(fs_id, img_name):
-                        b64 = read_image_b64(fs_id, img_name)
-                        if b64:
-                            user_content.append({
-                                "type": "image_url",
-                                "image_url": {"url": f"data:image/png;base64,{b64}"}
-                            })
+                    b64 = read_image_b64(fs_id, img_name, source_dir=source_dir)
+                    if b64:
+                        user_content.append({
+                            "type": "image_url",
+                            "image_url": {"url": f"data:image/png;base64,{b64}"}
+                        })
 
-            md_text = read_md(fs_id)
+            md_text = read_md(fs_id, source_dir=source_dir)
             user_content.append({"type": "text", "text": md_text + "\n"})
 
     # Target source
@@ -281,7 +300,7 @@ def build_prompt(target_id, few_shot, mode="text", cot=False):
     # Flux-scale note: color should use mag (scale-independent). Only decline rate
     # thresholds need scale adjustment since they're still in uJy/d.
     peak = _peak_flux(target_id)
-    if peak and (peak > 500 or peak < 100):
+    if config.PROMPT_VERSION != config.DUAL_TABLE_VERSION and peak and (peak > 500 or peak < 100):
         adj_decline = max(round(peak * 0.005), 1)
         adj_slow = max(round(peak * 0.0005), 0.1)
         target_header += (
@@ -318,17 +337,38 @@ def build_prompt(target_id, few_shot, mode="text", cot=False):
     if config.PROMPT_VERSION == config.DUAL_TABLE_VERSION:
         target_md += (
             "\n\n## Final v5 decision for this target\n"
-            "Use the system JSON schema, including Unsure. The embedded report protocol is historical. "
-            "In reasoning.primary_signal first identify the observed optical pattern. "
+            "Use the system JSON schema, including Unsure. "
+            "In reasoning.primary_signal describe the latest variation in A, then compare it with "
+            "the full observed history in B, including data after A. Cite nights, bands, fluxes and errors "
+            "for significant excursions. Explain whether A repeats the global pattern or stands apart. "
+            "Before assigning TDE to a blue event on a variable background, identify measurements "
+            "that distinguish it from the historical excursions; use Unsure if attribution is unresolved. "
             "Before using timing, state which of onset, peak and recovery are bracketed in each relevant "
             "band. Report a bound or an unconstrained duration for incomplete phases; apply timing cuts "
             "only if supported over the allowed interval. "
-            "For an AGN verdict, cite measured pre-event variability or dated same-band evidence "
-            "of recurrent or persistent variability beyond the current brightening and the photometric errors. "
-            "A single rise and partial decline is insufficient. Gaia counterpart separation does not "
-            "locate the galaxy center, and WISE color describes the host. If the AGN evidence check "
-            "fails, evaluate SN and TDE from their own positive evidence; use Unsure if they cannot "
-            "be distinguished. Sparse coverage alone does not establish Others."
+            "Interpret signed flux changes within a band using their uncertainties. Negative flux alone "
+            "cannot establish an artifact or Others. When only fading is seen, distinguish the later "
+            "low state from a pre-event baseline, and use Unsure if the classes are indistinguishable. "
+            "A single return to baseline, or incomplete recovery, carries zero weight between SN and TDE. "
+            "Describe the episode count and phase order in primary_signal. Exclude a single rise and fall, absence of recurrence, timing coverage and unconstrained trends from directional indicators. "
+            "Cite measured event colors with errors before considering their evolution. "
+            "Use resolved light-curve morphology only to corroborate independent evidence. "
+            "Do not use curvature or symmetry alone to choose a label or an Unsure preference; "
+            "count related descriptions of the same flare only once. "
+            "Distinguish photometric precision from coverage of onset, baseline and color. "
+            "Check whether post-window measurements in B continue the event and compare late colors "
+            "with measured earlier colors, reporting errors and any inter-band lag. Indicate which "
+            "colors are measured and which rely on interpolation. For SN require significant reddening "
+            "out of the TDE color zone. If timing limits the inference, use Unsure; give a preference "
+            "only with positive directional evidence, otherwise null. Boundary-overlapping colors "
+            "and a single smooth event do not establish a TDE preference. "
+            "If A continues persistent irregular same-band fluctuations resolved above the errors in B, "
+            "consider AGN. Use Unsure with an AGN preference when that interpretation is favored weakly. "
+            "If A and B coincide, compare the latest variation with earlier measurements within the shared span. "
+            "Gaia counterpart separation does not locate the galaxy center, and WISE color describes the host. "
+            "For recurrent-variable Others, cite the intervening observations that establish a quiet level "
+            "and separate the latest brightening from an earlier comparable episode. A local minimum or "
+            "gap alone cannot separate episodes. If the interpretations remain indistinguishable, use Unsure."
         )
     user_content.append({"type": "text", "text": target_md})
 

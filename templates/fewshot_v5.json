@@ -1,0 +1,29 @@
+{
+  "TDE": [
+    "WFST_J081300.60+210910.1_test",
+    "WFST_16166203215053524",
+    "wmx_TDE_2025vjw",
+    "wmx_TDE_2024tvd",
+    "wmx_TDE_2024yqo",
+    "wmx_TDE_2019qiz",
+    "ZTF20abgwfek_difference_photometry"
+  ],
+  "SN": [
+    "ZTF19aaapnxn_difference_photometry",
+    "WFST_J073922.03+305935.0_test",
+    "WFST_21081982263886345"
+  ],
+  "AGN": [
+    "WFST_10644045650985559",
+    "WFST_8527659713692013"
+  ],
+  "Others": [
+    "WFST_12972452648846295",
+    "WFST_12205006417560235",
+    "WFST_15545176713855582",
+    "WFST_17292998622577237",
+    "WFST_17293153241399704",
+    "WFST_19874797953482967",
+    "WFST_249612124291291"
+  ]
+}
