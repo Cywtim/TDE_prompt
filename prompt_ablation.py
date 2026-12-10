@@ -2,7 +2,7 @@
 
 python prompt_ablation.py prepare
 python prompt_ablation.py run /absolute/run/path --limit 9 --workers 3
-python prompt_ablation.py run /absolute/run/path --workers 5
+python prompt_ablation.py run /absolute/run/path
 python prompt_ablation.py summarize /absolute/run/path
 """
 import argparse
@@ -138,8 +138,17 @@ Give a concise evidence summary, not a step-by-step reasoning transcript.
 ## Required JSON output
 Return ONLY a JSON object. Allowed classification labels: TDE, SN, AGN, Others, Unsure.
 Use no more than three indicators and five short quality flags.
-{"classification":{"label":"TDE|SN|AGN|Others|Unsure","confidence":"high|medium|low","score":0.0,"unsure_preference":null},"reasoning":{"primary_signal":"brief evidence summary","indicators":[{"name":"...","value":"...","direction":"TDE|SN|AGN|Others"}]},"quality":{"flags":[]}}
 '''
+    preference = 'null'
+    if config.PROMPT_VERSION == config.DUAL_TABLE_VERSION:
+        text += ('For Unsure, select exactly one unsure_preference from TDE, SN, AGN or Others. '
+                 'Explain this tentative preference and its limitations in primary_signal. '
+                 'For every other label return JSON null for unsure_preference.\n')
+        preference = '"TDE|SN|AGN|Others"'
+    text += ('{"classification":{"label":"TDE|SN|AGN|Others|Unsure","confidence":"high|medium|low",'
+             '"score":0.0,"unsure_preference":' + preference + '},"reasoning":{"primary_signal":"brief '
+             'evidence summary","indicators":[{"name":"...","value":"...","direction":"TDE|SN|AGN|Others"}]},'
+             '"quality":{"flags":[]}}\n')
     assert '### 0.5 Source Morphology' not in text and '### 5. Host Galaxy' not in text
     return text
 
@@ -243,6 +252,8 @@ def prepare(args):
                 'image_transport': 'Frozen local PNG assets, expanded losslessly to base64 at request time. Saved request specs contain asset paths/hashes; result records include canonical expanded request-body SHA-256.',
                 'environment': {'python': platform.python_version(), 'platform': platform.platform(), 'packages': versions},
                 'few_shot': examples, 'targets': targets}
+    if config.PROMPT_VERSION == config.DUAL_TABLE_VERSION:
+        manifest['require_unsure_preference'] = True
     write_json(run / 'ground_truth.json', ground_truth)
     write_json(run / 'manifest.json', manifest)
     validate_frozen_inputs(run, manifest)
@@ -330,10 +341,11 @@ def execute_one(run, manifest, target, mode, max_attempts=3):
             return None
         attempt = {'started_utc': now(), 'attempt': len(prior_attempts) + number}
         try:
-            if not throttle_request():
-                return None
-            with classify._get_client().with_options(timeout=90.0, max_retries=0) as client:
-                response = client.chat.completions.create(**request)
+            with classify.API_SLOTS.acquire():
+                if not throttle_request():
+                    return None
+                with classify._get_client().with_options(timeout=90.0, max_retries=0) as client:
+                    response = client.chat.completions.create(**request)
             message = response.choices[0].message
             raw = message.content or getattr(message, 'reasoning_content', None) or ''
             parsed = classify.parse_response(raw)
@@ -345,6 +357,10 @@ def execute_one(run, manifest, target, mode, max_attempts=3):
                            content_field='content' if message.content else 'reasoning_content', valid_label=valid)
             if not valid:
                 raise ValueError('Response lacks a valid classification label; full raw response is saved in this attempt.')
+            if manifest.get('require_unsure_preference') and c['label'] == 'Unsure':
+                lean = c.get('unsure_preference')
+                if lean == 'Unsure' or lean not in manifest['classes']:
+                    raise ValueError('Unsure requires a preference for one of the definitive classes.')
             attempt['status'] = 'success'
         except Exception as error:
             attempt.update(status='error', error_type=type(error).__name__, error=redact_error(error))
@@ -542,7 +558,7 @@ def main():
     p.add_argument('--max-tokens', type=int, default=3000)
     p = sub.add_parser('run')
     p.add_argument('run_dir')
-    p.add_argument('--workers', type=int, default=5)
+    p.add_argument('--workers', type=int, default=config.LLM_CONCURRENCY)
     p.add_argument('--limit', type=int, default=0)
     p.add_argument('--retry-errors', action='store_true')
     p.add_argument('--request-interval', type=float, default=1.0)

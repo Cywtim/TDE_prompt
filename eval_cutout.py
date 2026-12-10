@@ -6,7 +6,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 import config
-from classify import sample_few_shot, build_prompt, call_api, parse_response, promt_load_index
+from classify import build_prompt, promt_load_index, request_classification
 
 os.environ.setdefault("NO_PROXY", "api.llm.ustc.edu.cn")
 
@@ -51,20 +51,25 @@ def main():
         
         try:
             messages = build_prompt(sid, few_shot, "multimodal")
-            raw, usage = call_api(messages, model=MODEL)
-            parsed = parse_response(raw)
+            parsed, _, _ = request_classification(messages, model=MODEL)
+            if "error" in parsed:
+                raise ValueError(parsed["error"])
         except Exception as e:
             print(f"FAIL ({e})")
             continue
         
         pred = parsed.get("classification", {}).get("label", "?")
+        preference = parsed.get("classification", {}).get("unsure_preference")
         conf = parsed.get("classification", {}).get("confidence", "?")
         score = parsed.get("classification", {}).get("score", 0)
         ok = (pred == true_label)
         if ok: correct += 1
         status = "OK" if ok else ("UNSURE" if pred == "Unsure" else "WRONG")
+        if pred == "Unsure" and preference:
+            status += f"→{preference}"
         print(f"pred={pred} conf={conf} score={score:.2f} [{status}]")
-        results.append({"sid": sid, "true": true_label, "pred": pred, "ok": ok, "score": score})
+        results.append({"sid": sid, "true": true_label, "pred": pred, "ok": ok, "score": score,
+                        "unsure_preference": preference})
     
     # Summary
     acc = correct / len(results) * 100 if results else 0

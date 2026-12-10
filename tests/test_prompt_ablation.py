@@ -3,6 +3,8 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 from PIL import Image, ImageDraw
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -79,6 +81,43 @@ SECRET_PROTOCOL
         self.assertNotIn('### 0.5 Source Morphology', prompt)
         self.assertNotIn('### 5. Host Galaxy', prompt)
         self.assertIn('## Required JSON output', prompt)
+
+    def test_compact_schema_reflects_active_prompt_version(self):
+        for version in ('v4', 'v5'):
+            with self.subTest(version=version), patch.object(ablation.config, 'PROMPT_VERSION', version):
+                prompt = ablation.common_system_prompt()
+                tail = prompt.split('## Required JSON output')[-1]
+                schema = json.loads(tail.splitlines()[-1])
+                if version == 'v5':
+                    self.assertIn('select exactly one unsure_preference', tail)
+                    self.assertEqual(schema['classification']['unsure_preference'], 'TDE|SN|AGN|Others')
+                else:
+                    self.assertIsNone(schema['classification']['unsure_preference'])
+
+    def test_pref_requirement_is_frozen_per_run_and_failed_attempts_keep_the_response(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(ablation, 'throttle_request', return_value=True):
+            run = Path(directory)
+            (run / 'inputs').mkdir()
+            (run / 'inputs/system.txt').write_text('FROZEN')
+            (run / 'target.md').write_text('BLINDED')
+            target = {'neutral_id': 'C0001', 'source_id': 'candidate', 'md': 'target.md'}
+            manifest = {'model': 'mock', 'temperature': 0, 'max_tokens': 3000,
+                        'classes': list(ablation.PRED_CLASSES), 'few_shot': []}
+            for required, preference, expected in [(False, None, 'success'), (True, None, 'error'),
+                                                   (True, 'Unsure', 'error'), (True, 'temporary_x', 'error'),
+                                                   (True, 'Others', 'success')]:
+                with self.subTest(required=required, preference=preference):
+                    frozen = {**manifest, 'require_unsure_preference': True} if required else manifest
+                    raw = json.dumps({'classification': {'label': 'Unsure', 'unsure_preference': preference}})
+                    response = SimpleNamespace(usage=None, model='mock', id='test', choices=[
+                        SimpleNamespace(message=SimpleNamespace(content=raw), finish_reason='stop')])
+                    with patch.object(ablation.classify, '_get_client') as client:
+                        mock_client = client.return_value.with_options.return_value.__enter__.return_value
+                        mock_client.chat.completions.create.return_value = response
+                        result = ablation.execute_one(run, frozen, target, 'md_only', max_attempts=1)
+                    self.assertEqual(result['status'], expected)
+                    attempt = ablation.read_json(run / result['attempt_files'][0])
+                    self.assertEqual(attempt['raw_response'], raw)
 
     def test_no_responses_are_not_reported_as_zero_performance(self):
         scores = ablation.metrics({}, {})

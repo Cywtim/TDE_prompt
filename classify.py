@@ -9,18 +9,29 @@ Usage:
 """
 
 import sys, os, json, random, argparse, base64, re, itertools, threading
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from datetime import datetime, timezone
+from uuid import uuid4
 
 import httpx
 from openai import OpenAI
+from openai.types import CompletionUsage
 
 import config
+from api_slots import SharedKeySlots
 from event_tables import EVENT_TITLE, HISTORY_TITLE, archived_rows, photometry_tables
 
 
-_KEY_POOL = itertools.cycle(config.API_KEYS)
-_KEY_LOCK = threading.Lock()
+# CLI batches and web collections acquire a slot before each API attempt.
+API_SLOTS = SharedKeySlots(config.API_KEY, config.LLM_CONCURRENCY)
+_PRINT_LOCK = threading.Lock()
+
+
+def _progress(message):
+    with _PRINT_LOCK:
+        print(message)
 
 
 def _get_client():
@@ -33,19 +44,14 @@ def _get_client():
     test with a module-level singleton — revert to this pattern only
     if the SSL errors return.
 
-    Round-robin over config.API_KEYS so concurrent callers (ThreadPoolExecutor
-    in TDEweb, or parallel CLI shards) spread load across keys; USTC counts
-    concurrency slots per-key, so multiple keys = more parallel slots.
     """
-    with _KEY_LOCK:
-        key = next(_KEY_POOL)
     # trust_env 默认 False：不读 shell 的 HTTP_PROXY/HTTPS_PROXY/ALL_PROXY。
     # 机器上带 socks:// 全局代理时，httpx 会在构造客户端阶段直接抛
     # "Unknown scheme for proxy URL"，让 CLI 与 TDEweb RLHL 分类全线失败；
     # 需要走代理时在 .env 设 LLM_TRUST_ENV=true。
     return OpenAI(
         base_url=config.API_BASE_URL,
-        api_key=key,
+        api_key=config.API_KEY,
         timeout=300,
         http_client=httpx.Client(trust_env=config.TRUST_ENV_PROXY, timeout=300),
     )
@@ -54,6 +60,39 @@ def _get_client():
 # ═══════════════════════════════════════════════════
 # Prompt building
 # ═══════════════════════════════════════════════════
+
+def _v5_legacy_table(match):
+    """Retain measured colors and sampling counts from older generated reports."""
+    heading, table = match.groups()
+    lines = table.splitlines()
+    cells = [line.strip().strip("|").split("|") for line in lines]
+    header = [cell.strip() for cell in cells[0]]
+    if heading.startswith("### 2.4"):
+        if header != ["Feature", "Confidence", "Reason"]:
+            return match[0]
+        count_only = re.compile(r"^\|\s*(?:Rise phase\s*\|[^|]+\|\s*\d+ pts in 10% window|"
+                                r"Decline\s*\|[^|]+\|\s*\d+ post-peak pts)\s*\|$")
+        return heading + "\n".join(line for line in lines if not count_only.fullmatch(line))
+
+    if "Cutoff" not in header or "Phase" not in header or "Trend" not in header:
+        return match[0]
+    if len(cells) < 2 or not all(re.fullmatch(r":?-+:?", cell.strip()) for cell in cells[1]):
+        return match[0]
+    if any(len(row) != len(header) for row in cells[2:]):
+        return match[0]
+    # Archived multicolor reports can be missing a separator cell for u-r.
+    if len(cells[1]) != len(header):
+        cells[1] = ["---"] * len(header)
+    drop_columns = {header.index("Phase")}
+    trend = header.index("Trend")
+    # Older tables use the same column name for a color measurement (Red/Blue).
+    if any(row[trend].strip().lower() in {"plat", "fall", "rise"} for row in cells[2:]):
+        drop_columns.add(trend)
+    return heading + "\n".join(
+        "|" + "|".join(cell for i, cell in enumerate(row) if i not in drop_columns) + "|"
+        for row in cells
+    )
+
 
 def read_md(source_id, include_raw=False, *, target_tables=False, source_dir=None):
     """Read analysis.md. If include_raw=False, strip Section 3 (Raw Light Curve data table) to save tokens.
@@ -101,6 +140,15 @@ def read_md(source_id, include_raw=False, *, target_tables=False, source_dir=Non
             else:
                 content = parts[0]
     if config.PROMPT_VERSION == config.DUAL_TABLE_VERSION:
+        # A fixed flux floor can label an entire faint, varying light curve as quiet.
+        content = re.sub(
+            r"(?ms)^### 2\.5 Baseline Detection[^\n]*\n\s*> (?:Quiet =|Threshold:) \|flux\| <"
+            r".*?(?=^#{2,3} |\Z)", "", content,
+        )
+        content = re.sub(
+            r"(?m)^(### (?:2\.3 Per-Phase Summary|2\.4 Data Quality Flags)[ \t]*\n(?:[ \t]*\n)*)"
+            r"(\|[^\n]*\|(?:\n\|[^\n]*\|)*)", _v5_legacy_table, content,
+        )
         # Archived reports and exemplars embed protocols under different section numbers.
         content = re.sub(r"(?ms)^## Section \d+: Classification Protocol[^\n]*\n.*?(?=^## |\Z)", "", content)
         content = re.sub(r"(?m)^> \*\*Interpretation:\*\* Pre-peak baseline[^\n]*\n", "", content)
@@ -166,14 +214,14 @@ def sample_few_shot(idx, n_per_class=None, exclude=None, exemplar_set=None):
                 bundled = (config.PROMPT_VERSION == config.DUAL_TABLE_VERSION
                            and (bundle / "analysis.md").is_file() and (bundle / "lightcurve.png").is_file())
                 if sid not in idx and not bundled:
-                    print(f"  [warn] fewshot exemplar '{sid}' not in index.json, skipping")
+                    _progress(f"  [warn] fewshot exemplar '{sid}' not in index.json, skipping")
                     continue
                 selected.append((sid, cls_name))
         if selected:
-            print(f"  [fewshot] using {len(selected)} curated exemplars from "
+            _progress(f"  [fewshot] using {len(selected)} curated exemplars from "
                   f"fewshot{'_' + exemplar_set if exemplar_set else ''}.json")
             return selected
-        print(f"  [warn] fewshot{'_' + exemplar_set if exemplar_set else ''}.json "
+        _progress(f"  [warn] fewshot{'_' + exemplar_set if exemplar_set else ''}.json "
               f"exists but no valid exemplars, falling back to random")
 
     # Fallback: random sampling
@@ -228,7 +276,8 @@ def _make_system_prompt(cot=False, has_cutout=False):
 
     # Handle CoT section
     if cot:
-        cot_path = config.PROMPTS_DIR / "cot.txt"
+        cot_template = "cot_v5.txt" if config.PROMPT_VERSION == config.DUAL_TABLE_VERSION else "cot.txt"
+        cot_path = config.PROMPTS_DIR / cot_template
         if not cot_path.exists():
             raise FileNotFoundError(f"CoT template not found: {cot_path}")
         cot_text = cot_path.read_text()
@@ -254,6 +303,48 @@ def _make_system_prompt(cot=False, has_cutout=False):
     text = text.replace("{__COT_SECTION__}", cot_block)
 
     return text
+
+_TARGET_HEADING = "## Target: Classify This Source\n\n"
+_WISE_AGN_CUTOFF = Decimal("0.5")
+
+
+def _target_wise_color(report):
+    """Read the catalog color from Section 1 of a single target report."""
+    section = re.search(r"(?ms)^## Section 1: Source Metadata[ \t]*\n(.*?)(?=^#|\Z)", report)
+    if not section:
+        return None
+    row = re.search(r"(?m)^\|\s*WISE W1/W2/W1-W2\s*\|([^|\n]+)\|[ \t]*$", section[1])
+    if not row:
+        return None
+    cells = [v.strip() for v in row[1].split("/")]
+    if len(cells) != 3:
+        return None
+    # Limits and quality annotations are not measured magnitudes. A dash is
+    # the catalog writer's placeholder for a missing band or color.
+    if any(v not in ("", "-", "—") and not re.fullmatch(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)", v)
+           for v in cells):
+        return None
+    w1, w2, color = [Decimal(v) if v not in ("", "-", "—") else None for v in cells]
+    if color is not None:
+        return color
+    if w1 is not None and w2 is not None:
+        return w1 - w2
+    return None
+
+
+def _prompt_wise_color(messages):
+    if not messages or messages[-1].get("role") != "user":
+        return None
+    content = messages[-1]["content"]
+    if isinstance(content, str):
+        _, heading, report = content.rpartition(_TARGET_HEADING)
+        return _target_wise_color(report) if heading else None
+    # In multimodal prompts the target report is the last block, after its
+    # images. Never use a WISE measurement from a labeled example.
+    if content and content[-1].get("type") == "text":
+        return _target_wise_color(content[-1]["text"])
+    return None
+
 
 def build_prompt(target_id, few_shot, mode="text", cot=False):
     """Build the API prompt. Returns messages list.
@@ -318,14 +409,17 @@ def build_prompt(target_id, few_shot, mode="text", cot=False):
             "then output the classification as JSON.\n\n"
         )
 
-    target_header += "## Target: Classify This Source\n\n"
+    target_header += _TARGET_HEADING
     user_content.append({"type": "text", "text": target_header})
 
+    target_lightcurve_attached = False
     if mode == "multimodal":
         for img_name in config.MULTIMODAL_IMAGES:
             if has_image(target_id, img_name):
                 b64 = read_image_b64(target_id, img_name)
                 if b64:
+                    if img_name == "lightcurve.png":
+                        target_lightcurve_attached = True
                     label = img_name.replace(".png", "").replace("_", " ")
                     user_content.append({"type": "text", "text": f"[Image: {label}]\n"})
                     user_content.append({
@@ -335,13 +429,16 @@ def build_prompt(target_id, few_shot, mode="text", cot=False):
 
     target_md = read_md(target_id, target_tables=config.PROMPT_VERSION == config.DUAL_TABLE_VERSION)
     if config.PROMPT_VERSION == config.DUAL_TABLE_VERSION:
+        wise_color = _target_wise_color(target_md)
         target_md += (
             "\n\n## Final v5 decision for this target\n"
             "Use the system JSON schema, including Unsure. "
             "In reasoning.primary_signal describe the latest variation in A, then compare it with "
             "the full observed history in B, including data after A. Cite nights, bands, fluxes and errors "
-            "for significant excursions. Explain whether A repeats the global pattern or stands apart. "
+            "for significant changes. Explain how A relates to any activity measured outside it. "
             "Assess baseline stability separately from the search for earlier complete outbursts. "
+            "Claim pre-event variability only from nights shown to precede the onset. "
+            "If onset or the earlier baseline is unobserved, give this indicator zero class weight. "
             "Check for same-band drift across comparison nights using the fluxes and errors. Inspect "
             "intermediate post-peak measurements for a resolved rebound, including rows after A. "
             "Cite the measurements and explain how they affect the event interpretation. "
@@ -350,30 +447,62 @@ def build_prompt(target_id, few_shot, mode="text", cot=False):
             "Before using timing, state which of onset, peak and recovery are bracketed in each relevant "
             "band. Report a bound or an unconstrained duration for incomplete phases; apply timing cuts "
             "only if supported over the allowed interval. "
-            "Interpret signed flux changes within a band using their uncertainties. Negative flux alone "
-            "cannot establish an artifact or Others. When only fading is seen, distinguish the later "
+            "Judge amplitude by relative changes in the same band. For documented total flux, give "
+            "the fractional change from a named, well-detected positive reference. For difference "
+            "flux or an unspecified flux zero, use the ratio of two measured net changes when the "
+            "reference change is resolved. Quote the dates and uncertainty. The absolute flux in "
+            "uJy and its sign have zero class weight. When only fading is seen, distinguish the later "
             "low state from a pre-event baseline, and use Unsure if the classes are indistinguishable. "
             "A single return to baseline, or incomplete recovery, carries zero weight between SN and TDE. "
             "Describe the episode count and phase order in primary_signal. Exclude a single rise and fall, absence of recurrence, timing coverage and unconstrained trends from directional indicators. "
             "Cite measured event colors with errors before considering their evolution. "
-            "Use resolved light-curve morphology only to corroborate independent evidence. "
+            "In every morphology description, compare dated, same-band levels supported by multiple "
+            "observing nights, with uncertainties. Describe the observed change separately in each "
+            "covered interval. A high-to-low difference across a gap leaves the intervening path open. "
+            "An unresolved local reversal or zero significant adjacent steps establishes neither "
+            "smoothness nor irregularity. Use a shape adjective only when the data resolve it. "
+            "For SN versus TDE, use resolved curvature or symmetry only to corroborate independent evidence. "
             "Do not use curvature or symmetry alone to choose a label or an Unsure preference; "
             "count related descriptions of the same flare only once. "
             "Distinguish photometric precision from coverage of onset, baseline and color. "
             "Check whether post-window measurements in B continue the event and compare late colors "
             "with measured earlier colors, reporting errors and any inter-band lag. Indicate which "
             "colors are measured and which rely on interpolation. For SN require significant reddening "
-            "out of the TDE color zone. If timing limits the inference, use Unsure; give a preference "
-            "only with positive directional evidence, otherwise null. Boundary-overlapping colors "
+            "out of the TDE color zone. If timing limits the inference, keep the label Unsure and "
+            "set unsure_preference to one allowed physical class. Explain the weak preference and "
+            "its limitations in primary_signal; disclose a tie when the data cannot rank the leaders. "
+            "Boundary-overlapping colors "
             "and a single smooth event do not establish a TDE preference. "
-            "If A continues persistent irregular same-band fluctuations resolved above the errors in B, "
-            "consider AGN. Use Unsure with an AGN preference when that interpretation is favored weakly. "
+            "For an eligible AGN label or preference, compare the event across the full optical history "
+            "with a possible superposed SN or TDE. A single sustained change may support AGN when other "
+            "measurements connect it to nuclear activity. A second peak is optional. "
+            "If citing a local dip and rebound, check both same-band nightly contrasts with their combined "
+            "errors. Give scatter or an unconfirmed dip zero AGN weight. Count repeated evidence only once. "
             "If A and B coincide, compare the latest variation with earlier measurements within the shared span. "
             "Gaia counterpart separation does not locate the galaxy center, and WISE color describes the host. "
-            "For recurrent-variable Others, cite the intervening observations that establish a quiet level "
-            "and separate the latest brightening from an earlier comparable episode. A local minimum or "
-            "gap alone cannot separate episodes. If the interpretations remain indistinguishable, use Unsure."
+            "Before describing recurrent brightenings for ANY class, check the chronological sequence "
+            "in each claimed band: first low, first high, intervening return to a measured low state, "
+            "then a new rise. Compare the two net increases in flux and their errors, not peak heights. "
+            "A low after the second high cannot separate the two highs. A small rebound within the "
+            "broad trend can be reported in primary_signal; without an independently supported second "
+            "episode it gives no recurrence weight to any class. If only generic variability remains, "
+            "use Unsure; Others requires positive evidence for another source type."
         )
+        if target_lightcurve_attached:
+            target_md += (
+                " Cross-check the target lightcurve.png against Table B: align the broad envelope "
+                "and seasonal gaps with dated same-band fluxes and uncertainties. For a candidate "
+                "second rise check its supporting nights in the table; report an unresolved rise or "
+                "a disagreement between the plot and measurements in primary_signal when relevant. "
+                "The plotted points and error bars represent the same exposures as the table and "
+                "supply no additional independent evidence."
+            )
+        if wise_color is not None and wise_color < _WISE_AGN_CUTOFF:
+            target_md += (
+                f"\nThe target's measured W1−W2 = {wise_color} mag excludes AGN under the "
+                "project's W1−W2 < 0.5 rule for both label and unsure_preference. "
+                "Compare TDE, SN and Others using independent evidence. Keep Unsure if unresolved."
+            )
     user_content.append({"type": "text", "text": target_md})
 
     if mode == "text":
@@ -412,13 +541,14 @@ def call_api(messages, model=None, max_tokens=None):
                 # 关服务端思考链：让模型直接输出 JSON，跳过 reasoning_content 噪音。
                 # USTC 网关(LiteLLM)只认这两个姿势之一，think_budget 类参数被过滤。
                 extra_body["chat_template_kwargs"] = {"enable_thinking": False}
-            response = _get_client().chat.completions.create(
-                model=model,
-                temperature=config.TEMPERATURE,
-                messages=messages,
-                max_tokens=max_tokens,
-                extra_body=extra_body or None,
-            )
+            with API_SLOTS.acquire(), _get_client() as client:
+                response = client.chat.completions.create(
+                    model=model,
+                    temperature=config.TEMPERATURE,
+                    messages=messages,
+                    max_tokens=max_tokens,
+                    extra_body=extra_body or None,
+                )
             msg = response.choices[0].message
             # Handle USTC API proxy: content may be None, fall back to reasoning_content
             text = msg.content or getattr(msg, "reasoning_content", None) or ""
@@ -426,7 +556,7 @@ def call_api(messages, model=None, max_tokens=None):
         except Exception as e:
             last_error = e
             if attempt < MAX_RETRIES - 1:
-                print(f"  [retry {attempt + 1}/{MAX_RETRIES}] {e}")
+                _progress(f"  [retry {attempt + 1}/{MAX_RETRIES}] {type(e).__name__}")
                 import time
                 time.sleep(2 ** attempt)
     raise last_error
@@ -475,6 +605,66 @@ def parse_response(raw_text):
     except (ValueError, json.JSONDecodeError):
         pass
     return {"error": "json_parse_failed", "raw": raw_text}
+
+
+def _missing_unsure_preference(classification):
+    pref = classification.get("unsure_preference")
+    return classification.get("label") == "Unsure" and (pref not in config.CLASSES or pref == "Unsure")
+
+
+def _selects_agn(classification):
+    return (classification.get("label") == "AGN"
+            or (classification.get("label") == "Unsure" and classification.get("unsure_preference") == "AGN"))
+
+
+def request_classification(messages, model=None):
+    """Validate a V5 decision against the target input and allow one correction."""
+    raw, usage = call_api(messages, model=model)
+    parsed = parse_response(raw)
+    if config.PROMPT_VERSION != config.DUAL_TABLE_VERSION:
+        return parsed, raw, usage
+    if isinstance(parsed, dict) and "error" in parsed:
+        return parsed, raw, usage
+    classification = parsed.get("classification") if isinstance(parsed, dict) else None
+    if not isinstance(classification, dict) or classification.get("label") not in config.CLASSES:
+        return {"error": "invalid_classification"}, raw, usage
+    wise_color = _prompt_wise_color(messages)
+    exclude_agn = wise_color is not None and wise_color < _WISE_AGN_CUTOFF
+    if _missing_unsure_preference(classification) or (exclude_agn and _selects_agn(classification)):
+        keep_unsure = classification["label"] == "Unsure"
+        eligible = [label for label in config.CLASSES if label != "Unsure" and not (exclude_agn and label == "AGN")]
+        correction = ""
+        if exclude_agn:
+            correction = (f"The target has measured W1−W2 = {wise_color} mag, below 0.5. "
+                          "Exclude AGN as both label and unsure_preference. ")
+        correction += ("Keep the original Unsure label. " if keep_unsure else
+                       "Reassess the event among the eligible classes. Use Unsure when unresolved. ")
+        correction += (
+            f"Return the complete corrected JSON. For Unsure, give exactly one unsure_preference "
+            f"from {', '.join(eligible)}. Briefly explain the decision and its uncertainty in "
+            "reasoning.primary_signal; disclose any tie."
+        )
+        raw, second_usage = call_api(
+            [*messages, {"role": "assistant", "content": raw}, {"role": "user", "content": correction}],
+            model=model,
+        )
+        counts = [u for u in (usage, second_usage) if u is not None]
+        if counts:
+            usage = CompletionUsage(**{
+                field: sum(getattr(u, field) for u in counts)
+                for field in ("prompt_tokens", "completion_tokens", "total_tokens")
+            })
+        parsed = parse_response(raw)
+        classification = parsed.get("classification") if isinstance(parsed, dict) else None
+        if not isinstance(classification, dict) or classification.get("label") not in config.CLASSES:
+            return {"error": "invalid_classification after correction"}, raw, usage
+        if exclude_agn and _selects_agn(classification):
+            return {"error": "AGN excluded by target WISE W1−W2 < 0.5 after correction"}, raw, usage
+        if (keep_unsure and classification["label"] != "Unsure") or _missing_unsure_preference(classification):
+            return {"error": "Unsure response lacks a valid physical-class preference after correction"}, raw, usage
+    if classification["label"] != "Unsure":
+        classification["unsure_preference"] = None
+    return parsed, raw, usage
 
 
 def _extract_reasoning(raw_text, parsed):
@@ -579,8 +769,29 @@ def _build_temporary_block(collection, raw_matched):
     return block
 
 
+def _has_zero_weight(indicator):
+    if not isinstance(indicator, dict):
+        return False
+    weight = indicator.get("weight")
+    if isinstance(weight, str):
+        try:
+            return Decimal(weight).is_zero()
+        except InvalidOperation:
+            return False
+    return type(weight) in (int, float) and weight == 0
+
+
 def save_result(source_id, parsed, raw_response, usage, mode, model, few_shot, cot=False,
-                collection=None):
+                collection=None, *, messages=None):
+    if config.PROMPT_VERSION == config.DUAL_TABLE_VERSION:
+        classification = parsed.get("classification", {})
+        if _missing_unsure_preference(classification):
+            raise ValueError("V5 Unsure requires a physical-class preference")
+        if _selects_agn(classification):
+            wise_color = (_prompt_wise_color(messages) if messages is not None
+                          else _target_wise_color(read_md(source_id)))
+            if wise_color is not None and wise_color < _WISE_AGN_CUTOFF:
+                raise ValueError("AGN excluded by target WISE W1−W2 < 0.5")
     temp_block = _build_temporary_block(collection, parsed.get("temporary_label"))
     # Backward-compatible top-level key (TDEweb filters on it). Only honoured
     # when the layer was actually applied: otherwise the prompt never asked for
@@ -600,7 +811,12 @@ def save_result(source_id, parsed, raw_response, usage, mode, model, few_shot, c
     # image_morphology -> None; the top-level host_galaxy is mirrored out of
     # image_morphology.host_galaxy when v4 supplies it, else falls back to whatever
     # the model volunteered.
-    img_morph = (parsed.get("reasoning") or {}).get("image_morphology")
+    reasoning = parsed.get("reasoning", {})
+    if config.PROMPT_VERSION == config.DUAL_TABLE_VERSION and isinstance(reasoning, dict):
+        indicators = reasoning.get("indicators")
+        if isinstance(indicators, list):
+            reasoning = {**reasoning, "indicators": [x for x in indicators if not _has_zero_weight(x)]}
+    img_morph = (reasoning or {}).get("image_morphology")
     result = {
         "source_id": source_id,
         "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -612,7 +828,7 @@ def save_result(source_id, parsed, raw_response, usage, mode, model, few_shot, c
             "total": usage.total_tokens if usage else 0,
         },
         "classification": parsed.get("classification", {}),
-        "reasoning": parsed.get("reasoning", {}),
+        "reasoning": reasoning,
         "image_morphology": img_morph,
         "host_galaxy": (img_morph or {}).get("host_galaxy") or parsed.get("host_galaxy"),
         "quality": parsed.get("quality", {}),
@@ -628,8 +844,15 @@ def save_result(source_id, parsed, raw_response, usage, mode, model, few_shot, c
         "_raw_response": raw_response,
     }
     out_path = config.RESULTS_DIR / _result_filename(source_id)
-    with open(out_path, "w") as f:
-        json.dump(result, f, indent=2, ensure_ascii=False)
+    temp = out_path.with_name(f".{out_path.name}.{uuid4().hex}.tmp")
+    try:
+        with temp.open("x", encoding="utf-8") as f:
+            if out_path.exists():
+                temp.chmod(out_path.stat().st_mode & 0o777)
+            json.dump(result, f, indent=2, ensure_ascii=False)
+        temp.replace(out_path)
+    finally:
+        temp.unlink(missing_ok=True)
     return result
 
 
@@ -654,13 +877,13 @@ def classify_one(source_id, mode="text", n_shot=None, model=None, force=False, c
     # Check if already done
     result_path = config.RESULTS_DIR / _result_filename(source_id)
     if result_path.exists() and not force:
-        print(f"  [skip] {source_id} -- result already exists (use --force to redo)")
+        _progress(f"  [skip] {source_id} -- result already exists (use --force to redo)")
         return None
 
     # Check source exists
     md_path = config.SOURCES_DIR / source_id / "analysis.md"
     if not md_path.exists():
-        print(f"  [error] {source_id} -- analysis.md not found. Run promt.py first.")
+        _progress(f"  [error] {source_id} -- analysis.md not found. Run promt.py first.")
         return None
 
     # Load index
@@ -673,7 +896,7 @@ def classify_one(source_id, mode="text", n_shot=None, model=None, force=False, c
     few_shot = sample_few_shot(idx, n_per_class=n_shot, exclude={source_id},
                                exemplar_set=exemplar_set)
     if n_shot > 0 and not few_shot:
-        print(f"  [error] {source_id} -- no labeled examples available in index.json")
+        _progress(f"  [error] {source_id} -- no labeled examples available in index.json")
         return None
 
     # Optional temporary layer: merge temporary few-shot before building prompt.
@@ -695,30 +918,31 @@ def classify_one(source_id, mode="text", n_shot=None, model=None, force=False, c
         mode_str += ", CoT"
     if collection:
         mode_str += f", temp({collection})"
-    print(f"  {source_id}: building prompt ({mode_str})")
+    _progress(f"  {source_id}: building prompt ({mode_str})")
     messages = build_prompt(source_id, few_shot, mode, cot=cot)
 
     # Optional temporary layer: append temporary-classes system section.
     if temp_section and len(messages) == 2:
         messages[0]["content"] = messages[0]["content"] + temp_section
 
-    # Call API
-    raw_text, usage = call_api(messages, model=model)
-
-    # Parse
-    parsed = parse_response(raw_text)
+    parsed, raw_text, usage = request_classification(messages, model=model)
+    if "error" in parsed:
+        _progress(f"  [error] {source_id}: {parsed['error']}")
+        return None
 
     # Save
     result = save_result(source_id, parsed, raw_text, usage, mode,
                          model or config.MODEL, few_shot, cot=cot,
-                         collection=collection)
+                         collection=collection, messages=messages)
 
     # Print summary
     cls_info = result.get("classification", {})
     label = cls_info.get("label", "?")
     conf = cls_info.get("confidence", "?")
     score = cls_info.get("score", 0)
-    print(f"  [done] {source_id} -> {label} ({conf}, score={score:.2f}) "
+    if label == "Unsure" and cls_info.get("unsure_preference"):
+        label = f"Unsure → {cls_info['unsure_preference']}"
+    _progress(f"  [done] {source_id} -> {label} ({conf}, score={score:.2f}) "
           f"[{result['tokens']['total']} tokens]")
 
     return result
@@ -732,13 +956,24 @@ def classify_all_unlabeled(mode="text", n_shot=None, model=None, force=False, co
     if not unlabeled:
         print("No unlabeled sources found in index.json")
         return
-    print(f"Classifying {len(unlabeled)} unlabeled sources...")
+    workers = min(config.LLM_CONCURRENCY, len(unlabeled))
+    print(f"Classifying {len(unlabeled)} unlabeled sources with {workers} workers...")
     done = 0
-    for sid in sorted(unlabeled):
-        result = classify_one(sid, mode=mode, n_shot=n_shot, model=model, force=force, cot=cot,
-                              exemplar_set=exemplar_set)
-        if result:
-            done += 1
+    sources = iter(sorted(unlabeled))
+
+    def run_one(sid):
+        return classify_one(sid, mode=mode, n_shot=n_shot, model=model, force=force,
+                            cot=cot, exemplar_set=exemplar_set)
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        pending = {pool.submit(run_one, sid) for sid in itertools.islice(sources, workers)}
+        while pending:
+            finished, pending = wait(pending, return_when=FIRST_COMPLETED)
+            for future in finished:
+                done += bool(future.result())
+                sid = next(sources, None)
+                if sid is not None:
+                    pending.add(pool.submit(run_one, sid))
     print(f"\nDone: {done}/{len(unlabeled)} classified")
 
 
@@ -754,7 +989,10 @@ def show_result(source_id):
     print(f"\n{'='*60}")
     print(f"  {source_id}")
     print(f"{'='*60}")
-    print(f"  Classification: {c.get('label', '?')}  ({c.get('confidence', '?')}, score={c.get('score', 0):.2f})")
+    label = c.get("label", "?")
+    if label == "Unsure" and c.get("unsure_preference"):
+        label = f"Unsure → {c['unsure_preference']}"
+    print(f"  Classification: {label}  ({c.get('confidence', '?')}, score={c.get('score', 0):.2f})")
     print(f"  Model: {r.get('model', '?')}  |  Mode: {r.get('mode', '?')}  |  {r['tokens']['total']} tokens")
     if reasoning.get("summary"):
         print(f"\n  Summary: {reasoning['summary']}")
@@ -821,16 +1059,13 @@ def classify_pipeline(source_id, model=None, cot=False, temporary_collection=Non
     if temp_section and len(messages) == 2:
         messages[0]["content"] = messages[0]["content"] + temp_section
 
-    raw_text, usage = call_api(
-        messages, model=model,
-    )
-    parsed = parse_response(raw_text)
+    parsed, raw_text, usage = request_classification(messages, model=model)
     if "error" in parsed:
         return {"error": parsed["error"]}
     result = save_result(source_id, parsed, raw_text, usage,
                          mode="multimodal", model=model,
                          few_shot=few_shot, cot=cot,
-                         collection=temporary_collection)
+                         collection=temporary_collection, messages=messages)
     out = {
         "label": result["classification"].get("label", "?"),
         "confidence": result["classification"].get("confidence", "?"),

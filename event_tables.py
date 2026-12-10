@@ -165,6 +165,107 @@ def _weighted_mean(values, errors, *, allow_scatter=False):
     return mean, uncertainty
 
 
+def _largest_binned_rise(levels):
+    """Return the dated-bin contrast, its size and its uncertainty."""
+    low = levels[0]
+    gain = 0.0
+    for current in levels[1:]:
+        delta = current[2] - low[2]
+        if delta > gain:
+            gain = delta
+            first, last = low, current
+        if current[2] < low[2]:
+            low = current
+    if gain == 0:
+        return "no later bin mean exceeds an earlier one", None, None
+    error = np.hypot(first[3], last[3])
+    description = (f"MJD {first[0]}-{first[1]} to {last[0]}-{last[1]}, "
+                   f"net +{gain:.3g} +/- {error:.2g} uJy")
+    return description, gain, error
+
+
+def _nightly_changes(rows):
+    """Summarize local changes in B without treating a peak count as an episode count."""
+    groups = defaultdict(list)
+    for _, mjd, band, flux, error in rows:
+        if np.isfinite(mjd) and np.isfinite(flux) and np.isfinite(error) and error > 0:
+            groups[band, int(np.floor(mjd))].append((flux, error))
+    if not groups:
+        return []
+
+    series = defaultdict(list)
+    for (band, night), observations in sorted(groups.items()):
+        fluxes, errors = np.asarray(observations).T
+        flux, error = _weighted_mean(fluxes, errors, allow_scatter=True)
+        series[band].append((night, flux, error))
+
+    lines = [
+        "Adjacent observed nights in B (per band, inverse-variance nightly means, "
+        "errors inflated for within-night scatter). Step significance uses the flux "
+        "difference divided by the quadrature sum of the two nightly errors. "
+        "A local turn is a sign change across three successive observed nights. "
+        "These counts cannot establish smoothness or irregularity. Below each band, "
+        "14-day bins compare independently sampled flux levels. Bin boundaries are fixed "
+        "at integer multiples of 14 MJD, with at least two nights per bin. Entries give "
+        "the first and last sampled night, number of nights, and inverse-variance mean "
+        "+/- 1 sigma in uJy, enlarged for excess nightly scatter. Inspect individual nights "
+        "for shorter features. Gaps leave intervening behavior unknown."
+    ]
+    for band, values in series.items():
+        nights, fluxes, errors = np.asarray(values).T
+        if len(nights) == 1:
+            lines.append(f"- {band}: one usable night, no between-night comparison.")
+            continue
+        steps = np.diff(fluxes) / np.hypot(errors[:-1], errors[1:])
+        turns = ((steps[:-1] > 0) & (steps[1:] < 0)) | ((steps[:-1] < 0) & (steps[1:] > 0))
+        large = np.abs(steps) >= 3
+        supported = np.count_nonzero(turns & large[:-1] & large[1:])
+        gaps = np.diff(nights)
+        i = int(np.argmax(gaps))
+        lines.append(
+            f"- {band}: {len(nights)} nights; {large.sum()}/{len(steps)} adjacent steps at "
+            f">=3 sigma; apparent turns: {turns.sum()}, with both steps at >=3 sigma: {supported}; "
+            f"longest spacing {int(gaps[i])} d (MJD {int(nights[i])} to {int(nights[i + 1])})."
+        )
+        boundaries = np.flatnonzero(np.diff(nights // 14)) + 1
+        levels = []
+        for block in np.split(np.asarray(values), boundaries):
+            if len(block) >= 2:
+                dates, flux, error = block.T
+                level, uncertainty = _weighted_mean(flux, error, allow_scatter=True)
+                levels.append((int(dates[0]), int(dates[-1]), level, uncertainty, len(block)))
+        if levels:
+            lines.append(f"  {band} measured levels (uJy): " + "; ".join(
+                f"{first}-{last} ({count}): {level:.3g} +/- {error:.2g}"
+                for first, last, level, error, count in levels) + ".")
+        # Compare changes on either side only if a full 14-day bin went unobserved.
+        if nights[i + 1] // 14 - nights[i] // 14 > 1:
+            before = [level for level in levels if level[1] <= nights[i]]
+            after = [level for level in levels if level[0] >= nights[i + 1]]
+            if len(before) >= 2 and len(after) >= 2:
+                first_text, gain1, err1 = _largest_binned_rise(before)
+                last_text, gain2, err2 = _largest_binned_rise(after)
+                lines.append(
+                    f"  {band} largest ordered increase among these multi-night bin means "
+                    f"before the gap: {first_text}; after the gap: {last_text}. "
+                    "Selected contrasts, measurement errors only. These describe sampled changes "
+                    "on the bin timescale; the gap does not separate physical events by itself."
+                )
+                if gain1 is not None and gain1 >= 3 * err1 and gain2 is not None:
+                    ratio = gain2 / gain1
+                    # The two contrasts come from four disjoint bins.
+                    ratio_error = np.hypot(err2, ratio * err1) / gain1
+                    lines.append(
+                        f"  {band} relative amplitude (later net rise / earlier net rise): "
+                        f"{100 * ratio:.1f}% +/- {100 * ratio_error:.1f} percentage points "
+                        "(first-order measurement errors, prior to accounting for selection). "
+                        "The denominator is the earlier measured change, not the source or host flux."
+                    )
+                    if gain2 < 3 * err2:
+                        lines.append(f"  {band}: even the selected later rise is below 3 sigma.")
+    return lines
+
+
 def _event_color_pairs(left, right, times, a, b, blue, red):
     """Match independent nightly detections, preferring same-night then shortest lag."""
     candidates = []
@@ -226,10 +327,11 @@ def _decline_colors(rows, start, end):
         peak = max(nightly, key=lambda n: nightly[n][0])
         last = max(nightly)
         if last > peak:
-            days = times[band, last] - times[band, peak]
-            rate = (nightly[last][0] - nightly[peak][0]) / days
-            lines.append(f"- {band} observed peak to last detection: MJD {peak} to {last}, "
-                         f"{rate:+.2f} uJy/d over {days:.1f} d (endpoint slope only).")
+            peak_flux, peak_err = nightly[peak]
+            last_flux, last_err = nightly[last]
+            lines.append(f"- {band} highest measured night MJD {peak}: {peak_flux:.3g} +/- {peak_err:.2g} uJy; "
+                         f"last detection MJD {last}: {last_flux:.3g} +/- {last_err:.2g} uJy. "
+                         "These endpoints alone do not measure a decline duration or rate.")
     for a, b, blue, red in (("g", "r", -.6, .1), ("u", "g", -.5, .4), ("u", "r", -.9, .2)):
         left, right = detections[a], detections[b]
         if not left or not right:
@@ -275,7 +377,8 @@ def photometry_tables(rows, *, archived=False):
     if start is not None:
         lines.append(f"Observing nights {start} through {end}, inclusive (floor of MJD).")
     if archived:
-        lines.append("MJD reconstructed from rounded Day and epoch in the archived raw table.")
+        lines.append("MJD reconstructed from rounded Day and epoch in the archived raw table. "
+                     "Rounding near an integer MJD can change nightly grouping.")
     lines.append("The original plot and derived features summarize the full history in B.")
     header = ["| Row ID | Night | MJD | Band | Flux (uJy) | Error (uJy) | Scope |",
               "|---:|---:|---:|---|---:|---:|---|"]
@@ -298,5 +401,5 @@ def photometry_tables(rows, *, archived=False):
         if scope == "event":
             lines.append(line)
         history.append(line)
-    lines.extend(["", HISTORY_TITLE, "", *header, *history])
+    lines.extend(["", HISTORY_TITLE, "", *_nightly_changes(rows), "", *header, *history])
     return "\n".join(lines)

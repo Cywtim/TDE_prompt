@@ -61,10 +61,13 @@ ZTF_prompt/
 Edit the `.env` file and fill in the API key:
 
 ```
-LLM_API_KEY=***  LLM_MODEL=deepseek-v4-pro
+LLM_API_KEY=***
+LLM_MODEL=deepseek-v4-pro
+LLM_CONCURRENCY=15
 ```
 
-- `LLM_API_KEY`: API key (required)
+- `LLM_API_KEY` selects one credential. Configurations that only set `LLM_API_KEY_LIST` use its first nonempty entry.
+- `LLM_CONCURRENCY` sets the maximum number of simultaneous classification requests for the configured key (default 15). The CLI batch and the TDEweb pending/repending batch use this worker count by default. POSIX processes running as the same user on one host coordinate using a shared temporary directory. Other platforms enforce the limit within each process.
 - `LLM_MODEL`: model name (default `deepseek-v4-pro`)
 
 ---

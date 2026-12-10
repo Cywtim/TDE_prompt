@@ -14,7 +14,7 @@ from pathlib import Path
 from collections import defaultdict, Counter
 
 import config
-from classify import classify_one, promt_load_index, parse_response
+from classify import build_prompt, promt_load_index, request_classification, sample_few_shot
 
 
 def evaluate(test_size=30, n_shot=3, classes=None, mode="text", model=None, verbose=False, cot=False):
@@ -67,7 +67,6 @@ def evaluate(test_size=30, n_shot=3, classes=None, mode="text", model=None, verb
         # Build few-shot from pool (exclude test set + current source)
         exclude = test_set.copy()
 
-        from classify import sample_few_shot, build_prompt, call_api
         few_shot = sample_few_shot(idx, n_per_class=n_shot, exclude=exclude)
         if n_shot > 0 and not few_shot:
             print("FAIL (no few-shot available)")
@@ -75,8 +74,9 @@ def evaluate(test_size=30, n_shot=3, classes=None, mode="text", model=None, verb
 
         messages = build_prompt(sid, few_shot, mode, cot=cot)
         try:
-            raw_text, usage = call_api(messages, model=model)
-            parsed = parse_response(raw_text)
+            parsed, _, usage = request_classification(messages, model=model)
+            if "error" in parsed:
+                raise ValueError(parsed["error"])
         except Exception as e:
             print(f"FAIL ({e})")
             errors.append({"source_id": sid, "true": true_label, "error": str(e)})
@@ -208,7 +208,10 @@ def evaluate(test_size=30, n_shot=3, classes=None, mode="text", model=None, verb
 
     # Token stats
     total_tokens = sum(r["tokens"] for r in results)
-    print(f"\n  Total tokens: {total_tokens} (~{total_tokens/len(results):.0f}/source)")
+    if results:
+        print(f"\n  Total tokens: {total_tokens} (~{total_tokens/len(results):.0f}/source)")
+    else:
+        print("\n  No successful classifications.")
 
     # Save evaluation report
     report = {
@@ -230,6 +233,7 @@ def evaluate(test_size=30, n_shot=3, classes=None, mode="text", model=None, verb
             if (tp := cm[cls_name][cls_name]) >= 0
         },
         "errors": wrong,
+        "request_errors": errors,
         "unsure": {
             "count": len(unsure),
             "rate": len(unsure) / len(results) if results else 0,
