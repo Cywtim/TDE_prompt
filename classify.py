@@ -11,6 +11,7 @@ Usage:
 import sys, os, json, random, argparse, base64, re, itertools, threading
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from decimal import Decimal, InvalidOperation
+from io import BytesIO
 from pathlib import Path
 from datetime import datetime, timezone
 from uuid import uuid4
@@ -21,7 +22,8 @@ from openai.types import CompletionUsage
 
 import config
 from api_slots import SharedKeySlots
-from event_tables import EVENT_TITLE, HISTORY_TITLE, archived_rows, photometry_tables
+from event_tables import (EVENT_TITLE, HISTORY_TITLE, PRE_EVENT_COUNT, PRE_EVENT_MIN_POINTS, SMOOTHED_BANDS,
+                          archived_rows, photometry_tables, read_baseline_annotation, select_photometry)
 
 
 # CLI batches and web collections acquire a slot before each API attempt.
@@ -95,6 +97,10 @@ def _v5_legacy_table(match):
 
 
 def read_md(source_id, include_raw=False, *, target_tables=False, source_dir=None):
+    return _read_report(source_id, include_raw, target_tables=target_tables, source_dir=source_dir)[0]
+
+
+def _read_report(source_id, include_raw=False, *, target_tables=False, source_dir=None):
     """Read analysis.md. If include_raw=False, strip Section 3 (Raw Light Curve data table) to save tokens.
     
     Keeps: Section 1 (Metadata), Section 2 (Derived Features), Section 4 (Classification Protocol).
@@ -102,14 +108,24 @@ def read_md(source_id, include_raw=False, *, target_tables=False, source_dir=Non
     """
     path = (source_dir or config.SOURCES_DIR) / source_id / "analysis.md"
     if not path.exists():
-        return f"[analysis.md not found for {source_id}]"
+        return f"[analysis.md not found for {source_id}]", None
+    plot_rows = None
     content = path.read_text()
     content, marker, appendix = content.partition("\n\n" + EVENT_TITLE + "\n")
     if target_tables:
         # Recompute the window even for previously generated dual-table files.
         # Their full-history table retains more MJD precision than legacy Day.
         rows = []
+        annotation = read_baseline_annotation(path.parent)
         if marker and HISTORY_TITLE in appendix:
+            if annotation is None:
+                embedded = re.search(r"(?m)^Source baseline annotation: (.*)$", appendix.split(HISTORY_TITLE, 1)[0])
+                if embedded:
+                    try:
+                        value = json.loads(embedded[1])
+                        annotation = value if isinstance(value, dict) else {}
+                    except ValueError:
+                        annotation = {}
             for line in appendix.split(HISTORY_TITLE, 1)[1].splitlines():
                 cells = [c.strip() for c in line.strip("|").split("|")]
                 if len(cells) == 7 and cells[0].isdigit():
@@ -120,7 +136,15 @@ def read_md(source_id, include_raw=False, *, target_tables=False, source_dir=Non
                         rows = []
                         break
         rounded = not rows or "MJD reconstructed from rounded Day" in appendix
-        tables = photometry_tables(rows or archived_rows(content), archived=rounded)
+        rows = rows or archived_rows(content)
+        selection = select_photometry(rows)
+        tables = photometry_tables(rows, archived=rounded, baseline_annotation=annotation,
+                                   selection=selection, include_excluded=False)
+        if selection.time_ids or selection.flux_ids:
+            from promt import retained_summary
+            plot_rows = selection.retained
+            content = retained_summary(content, source_id, plot_rows)
+            include_raw = False  # Full retained photometry is available in B.
         # The legacy endpoints can belong to different bands. A supplies band-specific slopes.
         content = re.sub(r"(?m)^\| (?:Rise time|Decline rate) \|[^\n]*\n", "", content)
         content = re.sub(r"(?ms)^### 2\.1 Global Morphology[^\n]*\n.*?(?=^#{2,3} |\Z)", "", content)
@@ -152,7 +176,18 @@ def read_md(source_id, include_raw=False, *, target_tables=False, source_dir=Non
         # Archived reports and exemplars embed protocols under different section numbers.
         content = re.sub(r"(?ms)^## Section \d+: Classification Protocol[^\n]*\n.*?(?=^## |\Z)", "", content)
         content = re.sub(r"(?m)^> \*\*Interpretation:\*\* Pre-peak baseline[^\n]*\n", "", content)
-    return content.rstrip() + "\n\n" + tables if target_tables else content
+    return (content.rstrip() + "\n\n" + tables if target_tables else content), plot_rows
+
+
+def _filtered_plot_b64(source_id, rows):
+    if not rows:
+        return None
+    from plot import draw_lightcurve
+    from promt import photometry_array
+    arr, bands = photometry_array(rows)
+    with BytesIO() as png:
+        draw_lightcurve(source_id, arr, png, band_names=bands)
+        return base64.b64encode(png.getvalue()).decode()
 
 
 def read_image_b64(source_id, filename="lightcurve.png", *, source_dir=None):
@@ -332,18 +367,18 @@ def _target_wise_color(report):
     return None
 
 
-def _prompt_wise_color(messages):
+def _target_report(messages):
     if not messages or messages[-1].get("role") != "user":
-        return None
+        return ""
     content = messages[-1]["content"]
     if isinstance(content, str):
         _, heading, report = content.rpartition(_TARGET_HEADING)
-        return _target_wise_color(report) if heading else None
+        return report if heading else ""
     # In multimodal prompts the target report is the last block, after its
     # images. Never use a WISE measurement from a labeled example.
     if content and content[-1].get("type") == "text":
-        return _target_wise_color(content[-1]["text"])
-    return None
+        return content[-1]["text"]
+    return ""
 
 
 def build_prompt(target_id, few_shot, mode="text", cot=False):
@@ -412,11 +447,15 @@ def build_prompt(target_id, few_shot, mode="text", cot=False):
     target_header += _TARGET_HEADING
     user_content.append({"type": "text", "text": target_header})
 
+    target_md, plot_rows = _read_report(target_id, target_tables=config.PROMPT_VERSION == config.DUAL_TABLE_VERSION)
     target_lightcurve_attached = False
     if mode == "multimodal":
         for img_name in config.MULTIMODAL_IMAGES:
             if has_image(target_id, img_name):
-                b64 = read_image_b64(target_id, img_name)
+                if img_name == "lightcurve.png" and plot_rows is not None:
+                    b64 = _filtered_plot_b64(target_id, plot_rows)
+                else:
+                    b64 = read_image_b64(target_id, img_name)
                 if b64:
                     if img_name == "lightcurve.png":
                         target_lightcurve_attached = True
@@ -427,7 +466,6 @@ def build_prompt(target_id, few_shot, mode="text", cot=False):
                         "image_url": {"url": f"data:image/png;base64,{b64}"}
                     })
 
-    target_md = read_md(target_id, target_tables=config.PROMPT_VERSION == config.DUAL_TABLE_VERSION)
     if config.PROMPT_VERSION == config.DUAL_TABLE_VERSION:
         wise_color = _target_wise_color(target_md)
         target_md += (
@@ -437,8 +475,12 @@ def build_prompt(target_id, few_shot, mode="text", cot=False):
             "the full observed history in B, including data after A. Cite nights, bands, fluxes and errors "
             "for significant changes. Explain how A relates to any activity measured outside it. "
             "Assess baseline stability separately from the search for earlier complete outbursts. "
-            "Claim pre-event variability only from nights shown to precede the onset. "
-            "If onset or the earlier baseline is unobserved, give this indicator zero class weight. "
+            "Use only the distinct exposures explicitly marked 'pre-event baseline' in B. "
+            "At 20 or fewer, or if unavailable, omit intrinsic baseline variability from the "
+            "indicators, preference and confidence; describe baseline coverage as insufficient. "
+            "Other pre-window points may sample the rise. Use B's listed smoothed candidate bands and their "
+            "dated 14-day levels for sustained irregularity. Raw scatter gives no support. "
+            "Cap each of these two indicators at 0.10 in total and tag them as instructed. "
             "Check for same-band drift across comparison nights using the fluxes and errors. Inspect "
             "intermediate post-peak measurements for a resolved rebound, including rows after A. "
             "Cite the measurements and explain how they affect the event interpretation. "
@@ -617,6 +659,43 @@ def _selects_agn(classification):
             or (classification.get("label") == "Unsure" and classification.get("unsure_preference") == "AGN"))
 
 
+def _variability_error(parsed, report):
+    """Check the two evidence budgets using the measurements sent for this target."""
+    reasoning = parsed.get("reasoning")
+    indicators = reasoning.get("indicators") if isinstance(reasoning, dict) else None
+    if not isinstance(indicators, list):
+        return None
+    totals = {"pre_event_variability": Decimal(0), "smoothed_irregularity": Decimal(0)}
+    for item in indicators:
+        if not isinstance(item, dict):
+            continue
+        kind = item.get("agn_evidence")
+        if not isinstance(kind, str) or kind not in totals:
+            if item.get("direction") == "AGN" and kind not in ("host_context", "independent_nuclear_activity"):
+                return "Tag each AGN indicator with the appropriate agn_evidence from the system rules."
+            continue
+        try:
+            weight = Decimal(str(item.get("weight")))
+        except InvalidOperation:
+            return f"Use a numeric weight for {kind}."
+        if not weight.is_finite() or not 0 <= weight <= Decimal("0.10"):
+            return f"The weight for {kind} must be in [0, 0.10]."
+        totals[kind] += weight
+        if totals[kind] > Decimal("0.10"):
+            return f"The total weight for {kind} across all entries must not exceed 0.10."
+        if not weight:
+            continue
+        if kind == "pre_event_variability":
+            count = re.search(r"(?m)^" + re.escape(PRE_EVENT_COUNT) + r"(\d+)$", report)
+            if not count or int(count[1]) < PRE_EVENT_MIN_POINTS:
+                return "Omit pre_event_variability: fewer than 21 valid exposures are established in the pre-event baseline."
+        else:
+            bands = re.search(r"(?m)^" + re.escape(SMOOTHED_BANDS) + r"([^\n]+)$", report)
+            if not bands or bands[1] == "none" or item.get("band") not in bands[1].split(", "):
+                return "Omit smoothed_irregularity unless its band is a listed smoothed candidate in B."
+    return None
+
+
 def request_classification(messages, model=None):
     """Validate a V5 decision against the target input and allow one correction."""
     raw, usage = call_api(messages, model=model)
@@ -628,15 +707,28 @@ def request_classification(messages, model=None):
     classification = parsed.get("classification") if isinstance(parsed, dict) else None
     if not isinstance(classification, dict) or classification.get("label") not in config.CLASSES:
         return {"error": "invalid_classification"}, raw, usage
-    wise_color = _prompt_wise_color(messages)
+    report = _target_report(messages)
+    wise_color = _target_wise_color(report)
     exclude_agn = wise_color is not None and wise_color < _WISE_AGN_CUTOFF
-    if _missing_unsure_preference(classification) or (exclude_agn and _selects_agn(classification)):
-        keep_unsure = classification["label"] == "Unsure"
+    evidence_error = _variability_error(parsed, report)
+    repair_label = _missing_unsure_preference(classification) or (exclude_agn and _selects_agn(classification))
+    if repair_label or evidence_error:
+        keep_unsure = repair_label and classification["label"] == "Unsure"
         eligible = [label for label in config.CLASSES if label != "Unsure" and not (exclude_agn and label == "AGN")]
         correction = ""
         if exclude_agn:
             correction = (f"The target has measured W1−W2 = {wise_color} mag, below 0.5. "
                           "Exclude AGN as both label and unsure_preference. ")
+        if evidence_error:
+            limits = [line for line in report.splitlines() if line.startswith((PRE_EVENT_COUNT, SMOOTHED_BANDS))]
+            correction += evidence_error + "\n" + "\n".join(limits) + (
+                "\nIf no smoothed band qualifies, omit all irregularity indicators. "
+                "Only a pre-event baseline count above 20 allows inspection. For pre-event variability, "
+                "cite significant changes between independent marked baseline nights and cap the total at 0.10. "
+                "For every remaining AGN-directed indicator include the agn_evidence field with one "
+                "applicable value: pre_event_variability, smoothed_irregularity, host_context, "
+                "or independent_nuclear_activity. Do not relabel disallowed evidence. "
+            )
         correction += ("Keep the original Unsure label. " if keep_unsure else
                        "Reassess the event among the eligible classes. Use Unsure when unresolved. ")
         correction += (
@@ -660,6 +752,9 @@ def request_classification(messages, model=None):
             return {"error": "invalid_classification after correction"}, raw, usage
         if exclude_agn and _selects_agn(classification):
             return {"error": "AGN excluded by target WISE W1−W2 < 0.5 after correction"}, raw, usage
+        evidence_error = _variability_error(parsed, report)
+        if evidence_error:
+            return {"error": evidence_error + " Still invalid after correction."}, raw, usage
         if (keep_unsure and classification["label"] != "Unsure") or _missing_unsure_preference(classification):
             return {"error": "Unsure response lacks a valid physical-class preference after correction"}, raw, usage
     if classification["label"] != "Unsure":
@@ -787,9 +882,13 @@ def save_result(source_id, parsed, raw_response, usage, mode, model, few_shot, c
         classification = parsed.get("classification", {})
         if _missing_unsure_preference(classification):
             raise ValueError("V5 Unsure requires a physical-class preference")
+        report = (_target_report(messages) if messages is not None
+                  else read_md(source_id, target_tables=True))
+        evidence_error = _variability_error(parsed, report)
+        if evidence_error:
+            raise ValueError(evidence_error)
         if _selects_agn(classification):
-            wise_color = (_prompt_wise_color(messages) if messages is not None
-                          else _target_wise_color(read_md(source_id)))
+            wise_color = _target_wise_color(report)
             if wise_color is not None and wise_color < _WISE_AGN_CUTOFF:
                 raise ValueError("AGN excluded by target WISE W1−W2 < 0.5")
     temp_block = _build_temporary_block(collection, parsed.get("temporary_label"))

@@ -149,6 +149,14 @@ mv templates/fewshot.json templates/fewshot.json.bak
 
 ---
 
+### V5 pre-event baseline
+
+V5 filters the target before calculating optical evidence. A time block of up to three distinct valid exposures is excluded when separated from other observations by two wholly unsampled 14-day bins (all bands combined). Within each remaining block and band, a flux group of up to three exposures is excluded when a comparison group has at least four and the intervening gap exceeds both five combined endpoint errors and five times the median spacing between adjacent ordered flux values. Either rule can exclude a measurement. The archived table preserves its Row ID and reason. The classification tables, derived features and target light-curve image use the retained rows.
+
+For a reviewed baseline, place `pre_event_baseline.json` beside the source's `analysis.md`. Supply either the Row IDs in the source photometry table, for example `{"row_ids": [1, 2, 3]}`, or one inclusive absolute MJD interval, for example `{"mjd_range": [60000.0, 60010.0]}`. An empty Row ID list declares an empty baseline. An unreadable or conflicting annotation disables the indicator.
+
+Without an annotation V5 checks the preceding observing block, separated by at least two empty 14-day bins, or a contiguous run of reference nights before the event in continuous coverage. It requires at least two baseline nights, checks for a possible prior event, and requires two significantly higher event nights in each represented band. Ambiguous coverage yields an unavailable baseline. Table B marks each selected exposure as `pre-event baseline`. Only more than 20 distinct valid marked exposures enable assessment of intrinsic pre-event variability.
+
 ## Step 4: Classification
 
 ```bash

@@ -12,6 +12,8 @@ class NightlyChangeTests(unittest.TestCase):
         nights = [60200.1, 60201.1, 60230.1, 60230.2, 60340.1, 60341.1]
         rows = [(i, night, "g", flux, 1.0) for i, (night, flux) in
                 enumerate(zip(nights, [8, 12, 100, 100, 3, 3]), 1)]
+        # Both observing blocks have sufficient coverage across the two bands.
+        rows.extend([(7, 60340.1, "r", 4, 1), (8, 60341.1, "r", 4, 1)])
         history = photometry_tables(rows).split(HISTORY_TITLE)[1]
         levels = next(line for line in history.splitlines() if "g measured levels" in line)
         self.assertIn("60200-60201 (2): 10 +/- 2", levels)
@@ -50,6 +52,8 @@ class NightlyChangeTests(unittest.TestCase):
         # Formal errors alone would make the discrepant middle night a significant peak.
         rows = [(1, 60000, "g", 0, 1), (2, 60001.2, "g", 0, 1),
                 (3, 60001.3, "g", 12, 1), (4, 60100, "g", 0, 1)]
+        rows.extend([(5, 60000, "r", 3, 1), (6, 60100.1, "r", 3, 1),
+                     (7, 60100.2, "r", 3, 1), (8, 60100.3, "r", 3, 1)])
         history = photometry_tables(rows).split(HISTORY_TITLE)[1]
         self.assertIn("g: 3 nights; 0/2 adjacent steps at >=3 sigma; apparent turns: 1, with both steps at >=3 sigma: 0", history)
         self.assertIn("longest spacing 99 d (MJD 60001 to 60100)", history)

@@ -10,14 +10,14 @@ Usage:
   python promt.py --relabel WFST_J101658 TDE
 """
 
-import sys, os, csv, json, glob, argparse
+import sys, os, csv, json, glob, argparse, re
 from pathlib import Path
 from collections import defaultdict
 import numpy as np
 
 import config
 from MAD import mad_clip
-from event_tables import photometry_tables
+from event_tables import photometry_tables, read_baseline_annotation, select_photometry
 
 BAND_STR = {1: "g", 2: "r", 3: "u"}
 BAND_INT = {"WFST-g": 1, "WFST-r": 2, "WFST-u": 3}
@@ -409,7 +409,43 @@ def _color_subtable(label, band_pair, color_mag, color_flux, arr, span):
     return lines
 
 
-def generate_md(source_id, arr, f, label="unknown", baseline=None):
+def photometry_array(rows):
+    """Convert retained report rows to the numeric array used for features and plotting."""
+    names = BAND_STR.copy()
+    for band in sorted({r[2] for r in rows} - set(names.values())):
+        names[len(names) + 1] = band
+    codes = {name: code for code, name in names.items()}
+    data = [(mjd, codes[band], flux, err) for _, mjd, band, flux, err in sorted(rows, key=lambda r: r[1])]
+    return np.asarray(data, dtype=float).reshape(-1, 4), names
+
+
+def retained_summary(content, source_id, rows):
+    """Refresh measurement-derived fields, preserving independent source metadata."""
+    arr, names = photometry_array(rows)
+    fields = {"Total points": str(len(rows))}
+    features = ""
+    if len(rows):
+        t0, last = arr[0, 0], arr[-1, 0]
+        peak = arr[arr[:, 2].argmax()]
+        fields.update({"MJD range": f"{t0:.1f} to {last:.1f} (span = {last-t0:.0f} d)",
+                       "Bands": ", ".join(names[b] for b in np.unique(arr[:, 1])),
+                       "Peak flux": f"{peak[2]:.2f} uJy ({names[peak[1]]}-band, day {peak[0]-t0:.1f})",
+                       "Cadence": f"~{(last-t0)/len(rows):.1f} d mean"})
+        if last > t0 and set(arr[:, 1]).issubset(BAND_STR):
+            relative, measured = compute_features(arr)
+            summary = generate_md(source_id, relative, measured, summary_only=True)
+            features = summary.partition("## Section 2: Derived Features")[2].strip()
+            fields["Total points"] = re.search(r"(?m)^\| Total points \| (.+?) \|$", summary)[1]
+    def metric(match):
+        name = match[1]
+        return f"| {name} | {fields[name]} |\n" if name in fields else ""
+
+    content = re.sub(r"(?m)^\| (Total points|MJD range|Bands|Peak flux|Cadence|Rise time|Decline rate|g-r at peak) \|[^\n]*\n", metric, content)
+    content = re.sub(r"(?ms)^### 2\.[1-5] (?:Global Morphology|Color Evolution|Per-Phase Summary|Data Quality Flags|Baseline Detection)[^\n]*\n.*?(?=^#{1,3} |\Z)", "", content)
+    return content.replace("## Section 2: Derived Features\n", "## Section 2: Derived Features\n\n" + features + "\n", 1)
+
+
+def generate_md(source_id, arr, f, label="unknown", baseline=None, *, summary_only=False):
     n = len(arr)
     span = arr[:, 0].max()
     t0 = f["t0"]
@@ -582,6 +618,8 @@ def generate_md(source_id, arr, f, label="unknown", baseline=None):
             L.append("")
 
 
+    if summary_only:
+        return "\n".join(L)
     L.append("## Section 3: Raw Light Curve\n")
     # Build header dynamically
     raw_header = "| Num | Day | B | Flux | Err | Phase | g-r (mag) | g-r (uJy)"
@@ -613,10 +651,14 @@ def generate_md(source_id, arr, f, label="unknown", baseline=None):
     L.append("")
 
     if config.PROMPT_VERSION == config.DUAL_TABLE_VERSION:
-        rows = ((i, t0 + day, BAND_STR[int(band)], flux, err)
-                for i, (day, band, flux, err) in enumerate(arr[:, :4], 1))
-        L.extend(["", photometry_tables(rows)])
-        return "\n".join(L)
+        rows = [(i, t0 + day, BAND_STR[int(band)], flux, err)
+                for i, (day, band, flux, err) in enumerate(arr[:, :4], 1)]
+        selection = select_photometry(rows)
+        annotation = read_baseline_annotation(config.SOURCES_DIR / source_id)
+        report = "\n".join(L)
+        if selection.time_ids or selection.flux_ids:
+            report = retained_summary(report, source_id, selection.retained)
+        return report + "\n\n" + photometry_tables(rows, baseline_annotation=annotation, selection=selection)
 
     L.append("## Section 4: Classification Protocol\n")
     L.append("### System Instruction")

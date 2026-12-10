@@ -35,31 +35,32 @@ BAND_ZH = {1: "g 波段", 2: "r 波段", 3: "u 波段"}
 
 # ── Plotting (lazy import to avoid heavy startup) ─────────
 
-def draw_lightcurve(source_id, arr, out_path):
+def draw_lightcurve(source_id, arr, out_path, *, band_names=None):
     """Draw light curve: u=blue, g=green, r=red.  Saves to out_path."""
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
+    from matplotlib.figure import Figure
     from matplotlib.ticker import MaxNLocator
 
     t0 = arr[:, 0].min()
     day = arr[:, 0] - t0
 
-    fig, ax = plt.subplots(figsize=(10, 5))
+    names = BAND_STR if band_names is None else band_names
+    colors = {b: BAND_COLOR.get(b, f"C{b % 10}") for b in names}
+    fig = Figure(figsize=(10, 5))
+    ax = fig.subplots()
     ax.set_facecolor("#fafafa")
 
-    for bnum in [1, 2, 3]:         # g, r, u
+    for bnum in names:
         mask = arr[:, 1] == bnum
         if not mask.any():
             continue
         d = day[mask]
         fl = arr[mask, 2]
         fe = arr[mask, 3]
-        color = BAND_COLOR[bnum]
-        label = f"{BAND_STR[bnum]} (n={mask.sum()})"
+        color = colors[bnum]
+        label = f"{names[bnum]} (n={mask.sum()})"
 
         ax.errorbar(d, fl, yerr=fe,
-                    fmt=BAND_MARKER[bnum],
+                    fmt=BAND_MARKER.get(bnum, "o"),
                     color=color, mec="white", mew=0.4,
                     ecolor=color, elinewidth=0.6, capsize=2, capthick=0.6,
                     markersize=5, alpha=0.85, label=label)
@@ -68,8 +69,8 @@ def draw_lightcurve(source_id, arr, out_path):
     pk_idx = np.argmax(arr[:, 2])
     pk_day = day[pk_idx]
     pk_flux = arr[pk_idx, 2]
-    pk_band_str = BAND_STR[int(arr[pk_idx, 1])]
-    pk_color = BAND_COLOR[int(arr[pk_idx, 1])]
+    pk_band_str = names[int(arr[pk_idx, 1])]
+    pk_color = colors[int(arr[pk_idx, 1])]
 
     ax.axvline(pk_day, color=pk_color, ls="--", lw=0.8, alpha=0.5)
     ax.annotate(
@@ -94,7 +95,6 @@ def draw_lightcurve(source_id, arr, out_path):
 
     fig.tight_layout(pad=1.2)
     fig.savefig(out_path, dpi=150, bbox_inches="tight")
-    plt.close(fig)
 
     return out_path
 
